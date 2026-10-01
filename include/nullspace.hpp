@@ -8,6 +8,7 @@
 #include <bit>
 #include <cassert>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -18,6 +19,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#include <unordered_map>
+#include <ankerl/unordered_dense.h>
 
 namespace todd {
 
@@ -28,10 +31,40 @@ struct TohpeZInfo {
     std::uint32_t bucket_id   = 0;
 };
 
+
 struct CountWSScore {
     std::uint32_t bucket_id = 0;
     index_t       count     = 0;
 };
+
+// Target band for the TOHPE inner z search. Candidates whose reduction lands
+// inside [min, max] are preferred; outside it, the closest to the band wins.
+// This lets a policy aim the cheap z ranking at a reduction size -- large
+// reductions early, small ones in the terminal band -- instead of always
+// taking the greatest available.
+struct TohpeRedTarget {
+    index_t min = 1;
+    index_t max = std::numeric_limits<index_t>::max();
+
+    // 0 inside the band, otherwise the distance to the nearer edge. Sorting
+    // ascending on this puts in-band candidates first, then the nearest
+    // out-of-band ones.
+    index_t distance(index_t reduction) const noexcept {
+        if (reduction < min)
+            return min - reduction;
+        if (reduction > max)
+            return reduction - max;
+        return 0;
+    }
+
+    // True when the band cannot exclude anything, so ranking by distance is
+    // the same as ranking by reduction and the cheaper comparator applies.
+    bool unbounded() const noexcept {
+        return min <= 1 && max == std::numeric_limits<index_t>::max();
+    }
+};
+
+
 
 namespace detail {
 
@@ -105,7 +138,8 @@ class PackedCountStorage {
         return out;
     }
 
-    void argmax_n_into(std::size_t n, std::vector<CountWSScore>& out) {
+    void argmax_n_into(std::size_t n, std::vector<CountWSScore>& out,
+                       const TohpeRedTarget& target = {}) {
         out.clear();
         if (n == 0 || touched_size_ == 0)
             return;
@@ -113,9 +147,16 @@ class PackedCountStorage {
         n = std::min(n, touched_size_);
         auto* const first = touched_ids_.get();
         auto* const last = first + touched_size_;
-        const auto better = [this](std::uint32_t a, std::uint32_t b) {
+        // Rank by distance to the target band first, then by reduction, then by
+        // id. With an unbounded band every distance is 0 and this degenerates
+        // to the original reduction ordering, so the default path is unchanged.
+        const auto better = [this, &target](std::uint32_t a, std::uint32_t b) {
             const index_t count_a = count_of_(a);
             const index_t count_b = count_of_(b);
+            const index_t dist_a  = target.distance(count_a);
+            const index_t dist_b  = target.distance(count_b);
+            if (dist_a != dist_b)
+                return dist_a < dist_b;
             return count_a != count_b ? count_a > count_b : a < b;
         };
         if (n < touched_size_) {
@@ -132,6 +173,7 @@ class PackedCountStorage {
             });
         }
     }
+
 
     CountWSScore argmax() const {
         assert(touched_size_ != 0);
@@ -248,7 +290,8 @@ class CompactCountStorage {
         return out;
     }
 
-    void argmax_n_into(std::size_t n, std::vector<CountWSScore>& out) {
+    void argmax_n_into(std::size_t n, std::vector<CountWSScore>& out,
+                       const TohpeRedTarget& target = {}) {
         out.clear();
         if (n == 0 || touched_size_ == 0)
             return;
@@ -257,9 +300,15 @@ class CompactCountStorage {
         auto* const first = selection_positions_.get();
         auto* const last = first + touched_size_;
         std::iota(first, last, std::uint32_t{0});
-        const auto better = [this](std::uint32_t a, std::uint32_t b) {
-            const Count count_a = counts_[a];
-            const Count count_b = counts_[b];
+        // See the note on the other storage: distance to the band first, then
+        // reduction, then id, so an unbounded band reproduces the old order.
+        const auto better = [this, &target](std::uint32_t a, std::uint32_t b) {
+            const Count   count_a = counts_[a];
+            const Count   count_b = counts_[b];
+            const index_t dist_a  = target.distance(static_cast<index_t>(count_a));
+            const index_t dist_b  = target.distance(static_cast<index_t>(count_b));
+            if (dist_a != dist_b)
+                return dist_a < dist_b;
             return count_a != count_b ? count_a > count_b : pos_to_id_[a] < pos_to_id_[b];
         };
         if (n < touched_size_) {
@@ -276,6 +325,7 @@ class CompactCountStorage {
             });
         }
     }
+
 
     CountWSScore argmax() const {
         assert(touched_size_ != 0);
@@ -371,9 +421,11 @@ class CountWS {
         return with_storage([n](auto& storage) { return storage.argmax_n(n); });
     }
 
-    void argmax_n_into(std::size_t n, std::vector<CountWSScore>& out) {
-        with_storage([n, &out](auto& storage) { storage.argmax_n_into(n, out); });
+    void argmax_n_into(std::size_t n, std::vector<CountWSScore>& out,
+                       const TohpeRedTarget& target = {}) {
+        with_storage([n, &out, &target](auto& storage) { storage.argmax_n_into(n, out, target); });
     }
+
 
     CountWSScore argmax() const {
         return with_storage([](const auto& storage) { return storage.argmax(); });
@@ -391,9 +443,22 @@ class CountWS {
 // Owns a matrix plus the indexes/bases reused during one policy iteration.
 class MatrixWithData {
   public:
-    explicit MatrixWithData(Matrix P, bool build_full_todd = true);
+    explicit MatrixWithData(Matrix P, bool build_full_todd = true, int lazy_mode = 0);
 
-    const ToddIndex& index() const noexcept { return index_; }
+    const ToddIndex& index() const;
+    bool has_index() const noexcept { return index_.has_value(); }
+    int lazy_mode() const noexcept { return lazy_mode_; }
+    // Lazy construction already rejects zero/repeated rows. The materialized
+    // index records the same property during its single-row insertion pass.
+    bool has_canonical_rows() const { return lazy_mode_ != 0 || index().has_canonical_rows(); }
+    mutable std::size_t row_bucket_calls = 0;
+    mutable std::size_t source_cache_hits = 0;
+    mutable std::size_t topk_cache_entries = 0;
+    mutable std::size_t topk_cache_bytes = 0;
+    mutable double candidate_seconds = 0;
+    mutable double bucket_seconds = 0;
+    void row_bucket(RowCView z, std::vector<SumEntry>& entries) const;
+    const std::vector<uint64_t>& row_hashes() const { return row_hashes_; }
     const Matrix&    P() const noexcept { return P_; }
     const Matrix&    tohpe_basis() const noexcept { return tohpe_basis_; }
 
@@ -414,7 +479,13 @@ class MatrixWithData {
   private:
     Matrix                              P_;
     Matrix                              tohpe_basis_;
-    const ToddIndex                     index_;
+    mutable std::optional<ToddIndex> index_;
+    int lazy_mode_ = 0;
+    std::vector<uint64_t> row_hashes_;
+    std::vector<uint64_t> hash_masks_;
+    ankerl::unordered_dense::map<uint64_t, index_t> row_hash_heads_;
+    std::vector<index_t> row_hash_next_;
+    ankerl::unordered_dense::map<Row, index_t, RowHash, RowEq> row_lookup_;
     bool                                can_build_full_todd_ = false;
     mutable std::optional<FullToddData> full_todd_;
 };
@@ -426,6 +497,7 @@ class Witness {
     virtual auto get_Y() const -> const Matrix& = 0;
 
     auto vector() const -> const auto& { return z_; }
+    // Input row count minus canonical output row count (not GF(2) matrix rank).
     auto rank_divergence(RowCView y) const -> int;
     auto get_special() const -> index_t { return special_; }
     auto get_pairs() const -> const std::vector<std::pair<index_t, index_t>>& { return pairs_; }
@@ -500,24 +572,39 @@ class TohpeGenerator {
     TohpeGenerator(std::shared_ptr<MatrixWithData> M);
     auto best_z_n(RowCView y, index_t num_samples) const -> std::vector<std::pair<Row, index_t>>;
     void best_z_n_into(RowCView y, index_t num_samples, std::vector<std::pair<Row, index_t>>& scratch_out) const;
-    void best_z_n_details_into(RowCView y, index_t num_samples, std::vector<TohpeZInfo>& scratch_out) const;
+    void best_z_n_details_into(RowCView y, index_t num_samples, std::vector<TohpeZInfo>& scratch_out,
+                               const TohpeRedTarget& target = {}) const;
 
     auto make(RowCView z) const -> NullSpace;
     auto make(RowCView z, std::uint32_t bucket_id) const -> NullSpace;
     auto make(index_t row) const -> NullSpace;
     auto make(index_t row1, index_t row2) const -> NullSpace;
     Row  best_z(RowCView y) const;
+    void cache_topk(const std::vector<Row>& keys) const;
 
     const Matrix& P() const noexcept { return M_->P(); }
 
   private:
+    void count_z_reductions_(RowCView y) const;
+    void lazy_best_z_(RowCView y, index_t n, std::vector<TohpeZInfo>& out, const TohpeRedTarget& target) const;
+    void fingerprint_best_(RowCView y, index_t n, std::vector<TohpeZInfo>& out, const TohpeRedTarget& target) const;
+    index_t cached_bucket_size_(RowCView z) const;
+    mutable std::size_t cache_payload_ = 0;
+    struct LazyBucket { index_t a, b, count; uint32_t next; };
+    mutable ankerl::unordered_dense::map<uint64_t, uint32_t> heads_;
+    mutable std::vector<LazyBucket> lazy_buckets_;
+    mutable std::vector<uint64_t> flat_keys_;
+    mutable std::vector<uint32_t> flat_heads_;
+    mutable std::unordered_map<Row, std::vector<SumEntry>, RowHash, RowEq> topk_cache_;
+    mutable ankerl::unordered_dense::map<Row, index_t, RowHash, RowEq> dense_counts_;
+
     std::shared_ptr<MatrixWithData> M_;
 
-    mutable CountWS                 ws_;
-    mutable std::vector<index_t>    scratch_ones_;
-    mutable std::vector<index_t>    scratch_zeros_;
-    mutable std::vector<CountWSScore> scratch_candidates_;
-    mutable std::vector<TohpeZInfo> scratch_z_infos_;
+    mutable CountWS                         ws_;
+    mutable std::vector<index_t>            scratch_ones_;
+    mutable std::vector<index_t>            scratch_zeros_;
+    mutable std::vector<CountWSScore>       scratch_candidates_;
+    mutable std::vector<TohpeZInfo>         scratch_z_infos_;
 };
 
 enum class SolutionBasisRequest : std::uint8_t {

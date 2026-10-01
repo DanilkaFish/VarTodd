@@ -1,5 +1,6 @@
 #include "matrix.hpp"
 #include "nullspace.hpp"
+#include "policy_expr.hpp"
 #include "random.hpp"
 #include "todd_generator.hpp"
 #include "typedef.hpp"
@@ -34,6 +35,29 @@ static Row bitvec_from_list(std::size_t n, const std::vector<bool>& bits) {
         if (bits[i])
             bv.set(i);
     return bv;
+}
+
+static bool todd_search_disabled(const PolicyConfig& config) {
+    return std::max(config.todd.pool.keep, static_cast<Int>(0)) == 0 &&
+           std::max(config.todd.pool.reserve, static_cast<Int>(0)) == 0 &&
+           std::max(config.tohpeprefix.pool.keep, static_cast<Int>(0)) == 0 &&
+           std::max(config.tohpeprefix.pool.reserve, static_cast<Int>(0)) == 0;
+}
+
+// Lazy TOHPE is useful for a small number of non-one-hot probes, but repeated
+// dense vectors eventually make its per-vector quadratic fingerprint work more
+// expensive than building ToddIndex.  Measurements on the optimized extension
+// (GF32: 1701 rows, GF64: 5103 rows) showed lazy winning through dense=2 and
+// indexed search winning at dense=4.  Sparse-only lazy search remained faster
+// through roughly rows/32 probes.  Keep the sparse threshold matrix-scaled.
+static int default_tohpe_mode(const PolicyConfig& config, index_t rows) {
+    if (!todd_search_disabled(config))
+        return 0;
+
+    const auto sparse = std::max(config.tohpe.sampling.sparse, static_cast<Int>(0));
+    const auto dense  = std::max(config.tohpe.sampling.dense, static_cast<Int>(0));
+    const auto sparse_limit = std::max<Int>(32, static_cast<Int>(rows / 32));
+    return dense <= 2 && sparse <= sparse_limit ? 20 : 0;
 }
 
 // Convert and canonicalize a C-style bool NumPy matrix into the compact core format.
@@ -361,12 +385,13 @@ py::class_<Tensor3D>(m, "Tensor3D")
     .def("__ne__", &Tensor3D::operator!=, py::is_operator());
 
 py::class_<MatrixWithData, std::shared_ptr<MatrixWithData>>(m, "MatrixWithData")
-    .def(py::init([](Matrix P, bool build_full_todd) {
-             return std::make_shared<MatrixWithData>(std::move(P), build_full_todd);
+    .def(py::init([](Matrix P, bool build_full_todd, int tohpe_mode) {
+             return std::make_shared<MatrixWithData>(std::move(P), build_full_todd, tohpe_mode);
          }),
-         py::arg("P"), py::arg("build_full_todd") = true)
+         py::arg("P"), py::arg("build_full_todd") = true, py::arg("tohpe_mode") = 0)
     .def_property_readonly("P", &MatrixWithData::P, py::return_value_policy::reference_internal)
     .def_property_readonly("tohpe_basis", &MatrixWithData::tohpe_basis, py::return_value_policy::reference_internal)
+    .def_property_readonly("tohpe_mode", &MatrixWithData::lazy_mode)
     .def("tohpe_dim", [](const MatrixWithData& M) { return M.tohpe_basis().rows(); });
 
 py::class_<NullSpace>(m, "NullSpace")
@@ -420,6 +445,7 @@ py::class_<CandidateExport>(m, "CandidateExport")
     .def_readwrite("pool_tohpe_size", &CandidateExport::pool_tohpe_size)
     .def_readwrite("pool_tohpeprefix_size", &CandidateExport::pool_tohpeprefix_size)
     .def_readwrite("pool_todd_size", &CandidateExport::pool_todd_size)
+    .def_readwrite("src", &CandidateExport::src)
     .def_readwrite("source", &CandidateExport::source)
     .def("__repr__", [](const CandidateExport& c) {
         return "CandidateExport(score=" + std::to_string(c.pool_score) +
@@ -451,11 +477,12 @@ py::class_<CandidateExport>(m, "CandidateExport")
                 c.pool_tohpe_size,
                 c.pool_tohpeprefix_size,
                 c.pool_todd_size,
-                c.source
+                c.source,
+                c.src
             );
         },
         [](py::tuple t) { 
-            if (t.size() != 11 && t.size() != 14 && t.size() != 16)
+            if (t.size() != 11 && t.size() != 14 && t.size() != 16 && t.size() != 17)
                 throw std::runtime_error("Invalid state!");
 
             CandidateExport c;
@@ -471,10 +498,10 @@ py::class_<CandidateExport>(m, "CandidateExport")
             c.num_better_dim = t[8].cast<decltype(c.num_better_dim)>();
             c.num_better_red = t[9].cast<decltype(c.num_better_red)>();
             c.num_better_pool_score = t[10].cast<decltype(c.num_better_pool_score)>();
-            if (t.size() == 14 || t.size() == 16) {
+            if (t.size() == 14 || t.size() >= 16) {
                 c.pool_size = t[11].cast<decltype(c.pool_size)>();
                 c.pool_tohpe_size = t[12].cast<decltype(c.pool_tohpe_size)>();
-                if (t.size() == 16) {
+                if (t.size() >= 16) {
                     c.pool_tohpeprefix_size = t[13].cast<decltype(c.pool_tohpeprefix_size)>();
                     c.pool_todd_size = t[14].cast<decltype(c.pool_todd_size)>();
                     c.source = t[15].cast<decltype(c.source)>();
@@ -483,6 +510,7 @@ py::class_<CandidateExport>(m, "CandidateExport")
                 }
             }
             
+            if (t.size() == 17) c.src = t[16].cast<std::string>();
             return c;
         }
     ));
@@ -509,6 +537,11 @@ py::class_<Stats>(m, "Stats")
     .def_readwrite("max_basis", &Stats::max_basis)
     .def_readwrite("max_reduction", &Stats::max_reduction)
     .def_readwrite("max_bucket", &Stats::max_bucket)
+    // Candidates whose policy score came out NaN or infinite. Non-zero means
+    // the policy is producing meaningless orderings, not that the run failed --
+    // such scores are neutralized so selection stays deterministic. Kept out of
+    // the pickle tuple so existing serialized Stats still load.
+    .def_readwrite("nonfinite_score_count", &Stats::nonfinite_score_count)
     .def("__repr__", [](const Stats& s) {
         return "Stats(total=" + std::to_string(s.total) +
                 ", z_researched=" + std::to_string(s.z_researched) +
@@ -617,115 +650,6 @@ py::class_<Stats>(m, "Stats")
         }
     ));
     // ---------------- Result ----------------
-    py::enum_<ScoringFunction::Function>(m, "Function")
-        .value("LINEAR", ScoringFunction::LINEAR)
-        .value("POLYNOM", ScoringFunction::POLYNOM)
-        .value("DISTANCE", ScoringFunction::DISTANCE)
-        .value("LOGARITHMIC", ScoringFunction::LOGARITHMIC)
-        .value("SIGMOID", ScoringFunction::SIGMOID)
-        .export_values();
-
-    // ScoringFunction class
-    py::class_<ScoringFunction>(m, "ScoringFunction")
-        .def(py::init<>())
-        .def(py::init([](ScoringFunction::Function type, float pow) {
-            ScoringFunction sf;
-            sf.type = type;
-            sf.pow = pow;
-            return sf;
-        }), py::arg("type") = ScoringFunction::LINEAR, py::arg("pow") = 2.0f)
-        .def_readwrite("type", &ScoringFunction::type)
-        .def_readwrite("pow", &ScoringFunction::pow)
-
-        .def(py::pickle(
-            [](const ScoringFunction& sf) { return py::make_tuple(static_cast<int>(sf.type), sf.pow); },
-            [](py::tuple t) { 
-                if (t.size() != 2) {
-                    throw std::runtime_error("Invalid state!");
-                }
-                ScoringFunction sf;
-                sf.type = static_cast<ScoringFunction::Function>(t[0].cast<int>());
-                sf.pow = t[1].cast<float>();
-                return sf; }
-            ));
-
-py::class_<ExplorationScore>(m, "ExplorationScore")
-    .def(py::init<const std::vector<float>&, const std::vector<float>&, const ScoringFunction&>(),
-             py::arg("weights") = std::vector<float>{0,0,0,0,0},
-             py::arg("centers") = std::vector<float>{0,0,0,0,0},
-             py::arg("sc") = ScoringFunction())
-    .def(py::init<const std::vector<float>&, const std::vector<float>&,float>(),
-        py::arg("weights") = std::vector<float>{0,0,0,0,0},
-        py::arg("centers") = std::vector<float>{0,0,0,0,0},
-        py::arg("pow")=1.0f)
-    .def("__len__", [](const ExplorationScore&) { return 5; })
-    .def("pow", [](const ExplorationScore& es) { return es.sc.pow; })
-    
-    .def("__getitem__",
-         [](const ExplorationScore& r, py::ssize_t index) {
-             if (index < 0 || index >= 10) {
-                 throw py::index_error("ExplorationScore weights index out of range");
-             }
-             if (index <= 4)
-                return py::float_(r.weights[index]);
-             return py::float_(r.centers[index - 5]);
-         })
-    
-    .def(py::pickle(
-        [](const ExplorationScore& r) { 
-            return py::make_tuple(r.weights, r.centers, r.sc);
-        },
-        [](py::tuple t) {
-            if (t.size() != 3)
-                throw std::runtime_error("Invalid state for ExplorationScore! Expected 6 elements.");
-            ExplorationScore es(
-                t[0].cast<std::vector<float>>(),
-                t[1].cast<std::vector<float>>(),
-                t[2].cast<ScoringFunction>()
-            );
-            return es;
-        }
-    ));
-
-py::class_<FinalizationScore>(m, "FinalizationScore")
-    .def(py::init<const std::vector<float>&, const std::vector<float>&, const ScoringFunction&>(),
-             py::arg("weights") = std::vector<float>{0,0,0,0,0,0},
-             py::arg("centers") = std::vector<float>{0,0,0,0,0,0},
-             py::arg("sc") = ScoringFunction())
-    .def(py::init<const std::vector<float>&, const std::vector<float>&,float>(),
-            py::arg("weights") = std::vector<float>{0,0,0,0,0,0},
-            py::arg("centers") = std::vector<float>{0,0,0,0,0,0},
-            py::arg("pow")=1.0f)
-    .def("pow", [](const FinalizationScore& fs) { return fs.sc.pow; })
-    .def("__len__", [](const FinalizationScore&) { return 6; })
-    
-    .def("__getitem__",
-         [](const FinalizationScore& r, py::ssize_t index) {
-             if (index < 0 || index >= 12) {
-                 throw py::index_error("FinalizationScore index out of range");
-             }
-             if (index <= 5)
-                return py::float_(r.weights[index]);
-             return py::float_(r.centers[index - 6]);
-         })
-    
-    .def(py::pickle(
-        [](const FinalizationScore& r) { 
-            return py::make_tuple(r.weights, r.centers, r.sc);
-        },
-        [](py::tuple t) {
-            if (t.size() != 3) {
-                throw std::runtime_error("Invalid state for FinalizationScore Expected 3 elements.");
-            }
-            FinalizationScore fs(
-                t[0].cast<std::vector<float>>(),
-                t[1].cast<std::vector<float>>(),
-                t[2].cast<ScoringFunction>()
-            );
-            return fs;
-        }
-    ));
-    // ---------------- Result ----------------
     py::class_<Result>(m, "Result")
         .def(py::init<>())
         .def_readwrite("chosen", &Result::chosen)
@@ -737,20 +661,196 @@ py::class_<FinalizationScore>(m, "FinalizationScore")
                    ", seed=" + std::to_string(static_cast<unsigned long long>(r.seed)) + ")";
         });
 
-    py::class_<PolicyScores>(m, "PolicyScores")
-        .def(py::init([](ExplorationScore exploration, FinalizationScore final) {
-                 return PolicyScores{std::move(exploration), std::move(final)};
+    // Compiled policy expression. Constructed from the flat program the Python
+    // authoring layer emits: parallel opcode/argument arrays, the literal pool,
+    // the free-scalar count, and the site whose knob set it is validated
+    // against. Structural validation happens in the constructor, so an
+    // instance that exists is safe to evaluate.
+    py::class_<PolicyProgram>(m, "PolicyProgram")
+        .def(py::init([](const std::vector<int>& ops, const std::vector<int>& args,
+                         const std::vector<float>& consts, std::size_t n_params, int site) {
+                 if (ops.size() != args.size())
+                     throw std::runtime_error("PolicyProgram: ops and args must have equal length");
+                 std::vector<Instr> code;
+                 code.reserve(ops.size());
+                 for (std::size_t i = 0; i < ops.size(); ++i) {
+                     if (ops[i] < 0 || args[i] < 0 || args[i] > 0xFFFF)
+                         throw std::runtime_error("PolicyProgram: opcode or argument out of range");
+                     code.push_back(Instr{static_cast<Op>(ops[i]), static_cast<std::uint16_t>(args[i])});
+                 }
+                 return PolicyProgram(std::move(code), consts, n_params, static_cast<PolicySite>(site));
              }),
-             py::arg("exploration") = ExplorationScore(), py::arg("final") = FinalizationScore())
+             py::arg("ops"), py::arg("args"), py::arg("consts"), py::arg("n_params") = 0,
+             py::arg("site") = static_cast<int>(PolicySite::Finalization))
+        .def_property_readonly("n_params", &PolicyProgram::n_params)
+        .def_property_readonly("site", [](const PolicyProgram& p) { return static_cast<int>(p.site()); })
+        .def_property_readonly("used_knobs",
+                               [](const PolicyProgram& p) {
+                                   std::vector<std::string> names;
+                                   for (std::size_t i = 0; i < k_knob_count; ++i)
+                                       if (p.uses(static_cast<Knob>(i)))
+                                           names.emplace_back(knob_name(static_cast<Knob>(i)));
+                                   return names;
+                               })
+        .def_property_readonly("ops",
+                               [](const PolicyProgram& p) {
+                                   std::vector<int> ops;
+                                   for (const Instr& in : p.code())
+                                       ops.push_back(static_cast<int>(in.op));
+                                   return ops;
+                               })
+        .def_property_readonly("args",
+                               [](const PolicyProgram& p) {
+                                   std::vector<int> args;
+                                   for (const Instr& in : p.code())
+                                       args.push_back(static_cast<int>(in.arg));
+                                   return args;
+                               })
+        .def_property_readonly("consts",
+                               [](const PolicyProgram& p) {
+                                   return std::vector<float>(p.consts().begin(), p.consts().end());
+                               })
+        // Evaluate on explicit knob values -- used by tests and by the
+        // load-time probe pass to check a policy stays finite.
+        .def(
+            "evaluate",
+            [](const PolicyProgram& p, const py::kwargs& kwargs) {
+                for (const auto& item : kwargs) {
+                    const auto name = py::cast<std::string>(item.first);
+                    bool known = name == "params";
+                    for (std::size_t i = 0; i < k_knob_count; ++i)
+                        known |= name == knob_name(static_cast<Knob>(i));
+                    if (!known) throw py::value_error("Unknown knob value: " + name);
+                }
+                KnobFrame f{};
+                const auto get = [&](const char* name, float fallback) {
+                    return kwargs.contains(name) ? kwargs[name].cast<float>() : fallback;
+                };
+                f.red = get("red", 0.0f);
+                f.dim = get("dim", 0.0f);
+                f.bucket = get("bucket", 0.0f);
+                f.yw = get("yw", 0.0f);
+                f.zw = get("zw", 0.0f);
+                f.zsize = get("zsize", 1.0f);
+                f.max_red = get("max_red", 0.0f);
+                f.tohpe = get("tohpe", 0.0f);
+                f.rank_red = get("rank_red", 0.0f);
+                f.rank_dim = get("rank_dim", 0.0f);
+                f.rank_score = get("rank_score", 0.0f);
+                f.pool_size = get("pool_size", 0.0f);
+                f.population_size = get("population_size", 0.0f);
+                f.pool_tohpe = get("pool_tohpe", 0.0f);
+                f.pool_prefix = get("pool_prefix", 0.0f);
+                f.pool_todd = get("pool_todd", 0.0f);
+                f.source = get("source", 0.0f);
+                f.bucket_id = get("bucket_id", 0.0f);
+                f.k_idx = get("k_idx", 0.0f);
+                f.l_idx = get("l_idx", 0.0f);
+                f.dn = get("dn", 1.0f);
+                f.wvwn = get("ysize", get("wvwn", 1.0f));
+                if (kwargs.contains("ysize") && kwargs.contains("wvwn") &&
+                    get("ysize", 1.0f) != get("wvwn", 1.0f))
+                    throw py::value_error("ysize and wvwn must agree");
+                std::vector<float> params;
+                if (kwargs.contains("params"))
+                    params = kwargs["params"].cast<std::vector<float>>();
+                // Explicit overrides are for this Python probe only. Substitute
+                // constants without adding branches to per-candidate evaluation.
+                std::vector<Instr> code(p.code().begin(), p.code().end());
+                std::vector<float> consts(p.consts().begin(), p.consts().end());
+                for (auto& in : code) {
+                    if (in.op != Op::LoadKnob) continue;
+                    const char* name = knob_name(static_cast<Knob>(in.arg));
+                    if (!kwargs.contains(name)) continue;
+                    if (consts.size() > std::numeric_limits<std::uint16_t>::max())
+                        throw py::value_error("Too many constants for explicit knob overrides");
+                    in.op = Op::LoadConst;
+                    in.arg = static_cast<std::uint16_t>(consts.size());
+                    consts.push_back(get(name, 0.0f));
+                }
+                return PolicyProgram(std::move(code), std::move(consts), p.n_params(), p.site()).eval(f, params);
+            })
+        .def("__repr__",
+             [](const PolicyProgram& p) {
+                 return "PolicyProgram(len=" + std::to_string(p.code().size()) +
+                        ", n_params=" + std::to_string(p.n_params()) + ")";
+             })
+        .def(py::pickle(
+            [](const PolicyProgram& p) {
+                std::vector<int> ops, args;
+                for (const Instr& in : p.code()) {
+                    ops.push_back(static_cast<int>(in.op));
+                    args.push_back(static_cast<int>(in.arg));
+                }
+                return py::make_tuple(ops, args, std::vector<float>(p.consts().begin(), p.consts().end()),
+                                      p.n_params(), static_cast<int>(p.site()));
+            },
+            [](py::tuple t) {
+                if (t.size() != 5)
+                    throw std::runtime_error("Invalid state for PolicyProgram");
+                const auto ops    = t[0].cast<std::vector<int>>();
+                const auto args   = t[1].cast<std::vector<int>>();
+                const auto consts = t[2].cast<std::vector<float>>();
+                std::vector<Instr> code;
+                code.reserve(ops.size());
+                for (std::size_t i = 0; i < ops.size(); ++i)
+                    code.push_back(
+                        Instr{static_cast<Op>(ops[i]), static_cast<std::uint16_t>(args[i])});
+                return PolicyProgram(std::move(code), consts, t[3].cast<std::size_t>(),
+                                     static_cast<PolicySite>(t[4].cast<int>()));
+            }));
+
+    // Knob metadata, so the Python layer and any generated documentation read
+    // the availability table from the engine rather than a second copy.
+    m.def("policy_knob_names", []() {
+        std::vector<std::string> names;
+        for (std::size_t i = 0; i < k_knob_count; ++i)
+            names.emplace_back(knob_name(static_cast<Knob>(i)));
+        return names;
+    });
+    m.def(
+        "policy_site_knobs",
+        [](int site) {
+            const KnobMask           mask = site_available_knobs(static_cast<PolicySite>(site));
+            std::vector<std::string> names;
+            for (std::size_t i = 0; i < k_knob_count; ++i)
+                if (mask.test(i))
+                    names.emplace_back(knob_name(static_cast<Knob>(i)));
+            return names;
+        },
+        py::arg("site"));
+
+    // The two compiled expressions, each with its own free scalars, so p.w(0)
+    // means "this expression's first parameter" in both and the scores can be
+    // written and tuned independently.
+    py::class_<PolicyScores>(m, "PolicyScores")
+        .def(py::init([](PolicyProgram exploration, PolicyProgram final,
+                         std::vector<float> exploration_params, std::vector<float> final_params) {
+                 return PolicyScores{std::move(exploration), std::move(final),
+                                     std::move(exploration_params), std::move(final_params)};
+             }),
+             py::arg("exploration")        = greedy_reduction_program(PolicySite::ExplorationZ),
+             py::arg("final")              = greedy_reduction_program(PolicySite::Finalization),
+             py::arg("exploration_params") = std::vector<float>{},
+             py::arg("final_params")       = std::vector<float>{})
         .def_readwrite("exploration", &PolicyScores::exploration)
         .def_readwrite("final", &PolicyScores::final)
-        .def("__repr__", [](const PolicyScores&) { return "PolicyScores(...)"; })
+        .def_readwrite("exploration_params", &PolicyScores::exploration_params)
+        .def_readwrite("final_params", &PolicyScores::final_params)
+        .def("__repr__",
+             [](const PolicyScores& s) {
+                 return "PolicyScores(exploration_params=" + std::to_string(s.exploration_params.size()) +
+                        ", final_params=" + std::to_string(s.final_params.size()) + ")";
+             })
         .def(py::pickle(
-            [](const PolicyScores& s) { return py::make_tuple(s.exploration, s.final); },
+            [](const PolicyScores& s) {
+                return py::make_tuple(s.exploration, s.final, s.exploration_params, s.final_params);
+            },
             [](py::tuple t) {
-                if (t.size() != 2)
+                if (t.size() != 4)
                     throw std::runtime_error("Invalid state for PolicyScores");
-                return PolicyScores{t[0].cast<ExplorationScore>(), t[1].cast<FinalizationScore>()};
+                return PolicyScores{t[0].cast<PolicyProgram>(), t[1].cast<PolicyProgram>(),
+                                    t[2].cast<std::vector<float>>(), t[3].cast<std::vector<float>>()};
             }));
 
     py::class_<ActionSelection>(m, "ActionSelection")
@@ -856,24 +956,51 @@ py::class_<FinalizationScore>(m, "FinalizationScore")
             }));
 
     py::class_<TohpeSearch>(m, "TohpeSearch")
-        .def(py::init([](SamplingBudget sampling, SourcePool pool, Int z_choices) {
-                 return TohpeSearch{std::move(sampling), pool, z_choices};
+        .def(py::init([](SamplingBudget sampling, SourcePool pool, Int z_choices, Int target_min_red,
+                         Int target_max_red) {
+                 if (target_min_red <= 0)
+                     throw py::value_error(
+                         "TohpeSearch.target_min_red must be > 0: a zero reduction is not a usable "
+                         "action, so a band starting at 0 cannot be targeted");
+                 if (target_max_red < target_min_red)
+                     throw py::value_error(
+                         "TohpeSearch.target_max_red must be >= target_min_red; got [" +
+                         int_repr(target_min_red) + ", " + int_repr(target_max_red) + "]");
+                 return TohpeSearch{std::move(sampling), pool, z_choices, target_min_red, target_max_red};
              }),
              py::arg("sampling") = SamplingBudget(), py::arg("pool") = SourcePool{2, 0},
-             py::arg("z_choices") = 8)
+             py::arg("z_choices") = 8, py::arg("target_min_red") = 1,
+             py::arg("target_max_red") = std::numeric_limits<Int>::max())
         .def_readwrite("sampling", &TohpeSearch::sampling)
         .def_readwrite("pool", &TohpeSearch::pool)
         .def_readwrite("z_choices", &TohpeSearch::z_choices)
-        .def("__repr__", [](const TohpeSearch& s) {
-            return "TohpeSearch(sampling=" + sampling_budget_repr(s.sampling) + ", pool=" +
-                   source_pool_repr(s.pool) + ", z_choices=" + int_repr(s.z_choices) + ")";
-        })
+        .def_readwrite("target_min_red", &TohpeSearch::target_min_red)
+        .def_readwrite("target_max_red", &TohpeSearch::target_max_red)
+        .def("__repr__",
+             [](const TohpeSearch& s) {
+                 const std::string band =
+                     s.target_max_red == std::numeric_limits<Int>::max()
+                         ? int_repr(s.target_min_red) + "..any"
+                         : int_repr(s.target_min_red) + ".." + int_repr(s.target_max_red);
+                 return "TohpeSearch(sampling=" + sampling_budget_repr(s.sampling) + ", pool=" +
+                        source_pool_repr(s.pool) + ", z_choices=" + int_repr(s.z_choices) +
+                        ", target_red=" + band + ")";
+             })
         .def(py::pickle(
-            [](const TohpeSearch& s) { return py::make_tuple(s.sampling, s.pool, s.z_choices); },
+            [](const TohpeSearch& s) {
+                return py::make_tuple(s.sampling, s.pool, s.z_choices, s.target_min_red, s.target_max_red);
+            },
             [](py::tuple t) {
-                if (t.size() != 3)
+                // Older pickles predate the reduction band; they load with the
+                // unbounded default, which reproduces their original ordering.
+                if (t.size() != 3 && t.size() != 5)
                     throw std::runtime_error("Invalid state for TohpeSearch");
-                return TohpeSearch{t[0].cast<SamplingBudget>(), t[1].cast<SourcePool>(), t[2].cast<Int>()};
+                TohpeSearch s{t[0].cast<SamplingBudget>(), t[1].cast<SourcePool>(), t[2].cast<Int>()};
+                if (t.size() == 5) {
+                    s.target_min_red = t[3].cast<Int>();
+                    s.target_max_red = t[4].cast<Int>();
+                }
+                return s;
             }));
 
     py::class_<TohpePrefixSearch>(m, "TohpePrefixSearch")
@@ -963,22 +1090,34 @@ py::class_<FinalizationScore>(m, "FinalizationScore")
 
     m.def(
         "policy_iteration",
-        [](Matrix cur_mat, PolicyConfig pcfg, index_t seed, index_t add_seed) {
+        [](Matrix cur_mat, PolicyConfig pcfg, index_t seed, index_t add_seed, int tohpe_mode) {
             const bool build_full_todd =
                 std::max(pcfg.tohpeprefix.pool.keep, static_cast<Int>(0)) > 0 ||
                 std::max(pcfg.tohpeprefix.pool.reserve, static_cast<Int>(0)) > 0 ||
                 std::max(pcfg.todd.pool.keep, static_cast<Int>(0)) > 0 ||
                 std::max(pcfg.todd.pool.reserve, static_cast<Int>(0)) > 0;
-            auto data = std::make_shared<MatrixWithData>(std::move(cur_mat), build_full_todd);
+            if (tohpe_mode < 0) {
+                tohpe_mode = default_tohpe_mode(pcfg, cur_mat.rows());
+            }
+            auto data = std::make_shared<MatrixWithData>(std::move(cur_mat), build_full_todd, tohpe_mode);
             return policy_iteration_impl(data, pcfg, seed, add_seed);
         },
         py::arg("cur_mat"), py::arg("policy_cfg") = PolicyConfig{}, py::arg("seed") = 21, py::arg("add_seed") = 0,
+        py::arg("tohpe_mode") = -1,
         py::call_guard<py::gil_scoped_release>());
     m.def(
         "policy_iteration",
-        [](std::shared_ptr<MatrixWithData> data, PolicyConfig pcfg, index_t seed, index_t add_seed) {
+        [](std::shared_ptr<MatrixWithData> data, PolicyConfig pcfg, index_t seed, index_t add_seed, int tohpe_mode) {
+            if (tohpe_mode < 0) {
+                tohpe_mode = default_tohpe_mode(pcfg, data->P().rows());
+            }
+            if (tohpe_mode >= 0 && tohpe_mode != data->lazy_mode()) {
+                data = std::make_shared<MatrixWithData>(
+                    Matrix(data->P()), data->full_todd_ready(), tohpe_mode);
+            }
             return policy_iteration_impl(data, pcfg, seed, add_seed);
         },
         py::arg("data"), py::arg("policy_cfg") = PolicyConfig{}, py::arg("seed") = 21, py::arg("add_seed") = 0,
+        py::arg("tohpe_mode") = -1,
         py::call_guard<py::gil_scoped_release>());
 }
