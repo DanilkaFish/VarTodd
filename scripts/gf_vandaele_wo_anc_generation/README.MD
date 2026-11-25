@@ -72,7 +72,7 @@ Verifies that the CCZ-based representation (from `gf2_decomposition.py`) matches
 python scripts/gf_vandaele_wo_anc_generation/test_gf2.py
 ```
 
-It runs a small built‑in example and performs exhaustive testing for small `n` (randomized for larger `n`).
+It compares the full parity signature against basis products computed independently by binary polynomial long division for five moduli of degrees 3 through 8.
 
 ## Requirements
 
