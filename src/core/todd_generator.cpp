@@ -44,11 +44,6 @@ template <class Score> class TopKPool {
   public:
     explicit TopKPool(std::size_t limit, Score keyfn = Score{}) : limit_(limit), keyfn_(std::move(keyfn)) {}
 
-    std::size_t size() const noexcept { return heap_.size(); }
-
-    bool empty() const noexcept { return heap_.empty(); }
-    void reserve(std::size_t n) { heap_.reserve(n); }
-
     std::pair<float, float> push(Candidate&& c) {
         if (limit_ == 0)
             return {0, 0};
@@ -64,12 +59,6 @@ template <class Score> class TopKPool {
         heap_.back() = Node{key, std::move(c)};
         std::push_heap(heap_.begin(), heap_.end(), worse_node_);
         return {key, tohpe};
-    }
-
-    void merge_from(TopKPool& other) {
-        for (auto& n : other.heap_)
-            push(std::move(n.cand));
-        other.heap_.clear();
     }
 
     std::vector<Candidate> release_unsorted() {
@@ -100,18 +89,6 @@ template <class Score> class TopKPool {
         return worse_candidate_(a.key, a.cand, b_key, b);
     }
 };
-
-template <class TohpeGenProvider, class FullGenProvider>
-NullSpace make_candidate_nullspace(Candidate const& c, TohpeGenProvider& get_tohpe_gen, FullGenProvider& get_full_gen) {
-    if (c.is_tohpe()) {
-        if (c.bucket_id != Candidate::no_bucket_id)
-            return get_tohpe_gen().make(c.z, c.bucket_id);
-        return get_tohpe_gen().make(c.z);
-    }
-    if (c.l == k_single_sentinel<Int>())
-        return get_full_gen().make(static_cast<index_t>(c.k));
-    return get_full_gen().make(static_cast<index_t>(c.k), static_cast<index_t>(c.l));
-}
 
 std::uint64_t splitmix64_step(std::uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
@@ -319,15 +296,75 @@ PolicyIterationContext make_policy_context(const std::shared_ptr<MatrixWithData>
     return ctx;
 }
 
+bool pool_preferred(Candidate const& a, Candidate const& b) {
+    return scored_candidate_preferred(a, a.pool_score, b, b.pool_score);
+}
+
+// Source retention is over canonical successors. Bucket-local TopKPool still
+// limits raw actions per Z. The worst retained representative is at the root.
+class DistinctSourcePool {
+  public:
+    explicit DistinctSourcePool(std::size_t limit) : limit_(limit) {}
+
+    // Traversal historically stops on raw supply after the per-bucket cap.
+    // Keep this independent of how many successors turn out to be equivalent.
+    std::size_t raw_size() const { return raw_size_; }
+
+    template <class MakeState>
+    void offer(Candidate&& candidate, MakeState&& make_state) {
+        if (!limit_)
+            return;
+        if (raw_size_ < limit_)
+            ++raw_size_;
+        // A candidate below the cutoff cannot improve any representative.
+        if (heap_.size() == limit_ && !pool_preferred(candidate, heap_.front().candidate))
+            return;
+
+        auto state = canonical_parity_matrix(make_state(scratch_));
+        auto same = std::find_if(heap_.begin(), heap_.end(),
+                                 [&](const FinalizedAction& action) { return action.state == state; });
+        if (same != heap_.end()) {
+            if (pool_preferred(candidate, same->candidate)) {
+                same->candidate = std::move(candidate);
+                std::make_heap(heap_.begin(), heap_.end(), preferred);
+            }
+            return;
+        }
+        if (heap_.size() == limit_) {
+            std::pop_heap(heap_.begin(), heap_.end(), preferred);
+            heap_.pop_back();
+        }
+        heap_.push_back({std::move(candidate), std::move(state)});
+        std::push_heap(heap_.begin(), heap_.end(), preferred);
+    }
+
+    void merge_bucket(TopKPool<ExplorationScorer>& bucket, const NullSpace& ns) {
+        for (auto& c : bucket.release_unsorted())
+            offer(std::move(c), [&](auto& scratch) { return ns.apply(c.vec, scratch); });
+    }
+
+    FinalizedActions release() { return std::move(heap_); }
+
+  private:
+    static bool preferred(const FinalizedAction& a, const FinalizedAction& b) {
+        return pool_preferred(a.candidate, b.candidate);
+    }
+
+    std::size_t limit_;
+    std::size_t raw_size_ = 0;
+    FinalizedActions heap_;
+    std::vector<std::uint8_t> scratch_;
+};
+
 struct CandidatePools {
     TopKPool<ExplorationScorer> tohpe_pool;
-    TopKPool<ExplorationScorer> tohpeprefix_pool;
-    TopKPool<ExplorationScorer> todd_pool;
+    DistinctSourcePool tohpeprefix_pool;
+    DistinctSourcePool todd_pool;
 
     explicit CandidatePools(const NormalizedPolicyConfig& config)
         : tohpe_pool(config.tohpe.pool.keep, config.escore()),
-          tohpeprefix_pool(config.tohpeprefix.pool.keep, config.escore()),
-          todd_pool(config.todd.pool.keep, config.escore()) {}
+          tohpeprefix_pool(config.tohpeprefix.pool.keep),
+          todd_pool(config.todd.pool.keep) {}
 };
 
 struct GenerationOutput {
@@ -451,60 +488,9 @@ void diversify_buckets(Buckets& buckets, std::size_t max_count, float temperatur
     buckets = std::move(out);
 }
 
-bool pool_preferred(Candidate const& a, Candidate const& b) {
-    return scored_candidate_preferred(a, a.pool_score, b, b.pool_score);
-}
-
-// Move the reserved best prefix from one source; remaining candidates are merged and sorted later.
-void take_source_quota(std::vector<Candidate>& out, std::vector<Candidate>& src, std::size_t desired,
-                       std::size_t hard_limit) {
-    if (desired == 0 || hard_limit == 0 || out.size() >= hard_limit || src.empty())
-        return;
-    const std::size_t n = std::min({desired, hard_limit - out.size(), src.size()});
-    std::partial_sort(src.begin(), src.begin() + static_cast<std::ptrdiff_t>(n), src.end(), pool_preferred);
-    for (std::size_t i = 0; i < n; ++i)
-        out.push_back(std::move(src[i]));
-    src.erase(src.begin(), src.begin() + static_cast<std::ptrdiff_t>(n));
-}
-
-std::vector<Candidate> merge_source_candidates(std::vector<Candidate> tohpe, std::vector<Candidate> tohpeprefix,
-                                               std::vector<Candidate> todd, std::size_t final_size,
-                                               std::size_t tohpe_reserve, std::size_t tohpeprefix_reserve,
-                                               std::size_t todd_reserve) {
-    std::vector<Candidate> out;
-    out.reserve(final_size);
-    take_source_quota(out, tohpe, tohpe_reserve, final_size);
-    take_source_quota(out, tohpeprefix, tohpeprefix_reserve, final_size);
-    take_source_quota(out, todd, todd_reserve, final_size);
-
-    std::vector<Candidate> rest;
-    rest.reserve(tohpe.size() + tohpeprefix.size() + todd.size());
-    for (auto& c : tohpe)
-        rest.push_back(std::move(c));
-    for (auto& c : tohpeprefix)
-        rest.push_back(std::move(c));
-    for (auto& c : todd)
-        rest.push_back(std::move(c));
-
-    const std::size_t remaining = final_size - out.size();
-    if (remaining < rest.size()) {
-        std::partial_sort(rest.begin(), rest.begin() + static_cast<std::ptrdiff_t>(remaining), rest.end(),
-                          pool_preferred);
-        rest.resize(remaining);
-    } else {
-        std::sort(rest.begin(), rest.end(), pool_preferred);
-    }
-    for (auto& c : rest) {
-        out.push_back(std::move(c));
-    }
-    return out;
-}
-
 FinalizedActions limit_unique_actions(FinalizedActions all, std::size_t final_size, std::size_t tohpe_reserve,
                                       std::size_t tohpeprefix_reserve, std::size_t todd_reserve) {
-    if (all.size() <= final_size && tohpe_reserve == 0 && tohpeprefix_reserve == 0 && todd_reserve == 0)
-        return all;
-
+    // Resolve quotas and order the remaining states by exploration score.
     std::vector<bool> selected(all.size(), false);
     std::vector<std::size_t> order;
     order.reserve(std::min(final_size, all.size()));
@@ -672,7 +658,6 @@ void generate_tohpe_candidates(PolicyIterationContext& ctx, const NormalizedPoli
     if (config.tohpe.pool.keep <= 0)
         return;
 
-    auto local_pool = TopKPool<ExplorationScorer>(config.tohpe.pool.keep, config.escore());
     const index_t dim                 = ctx.tohpe_dim;
     const Int     dim_int             = detail::checked_int_from_index(dim, "TOHPE basis dimension overflow");
     out.stats.max_basis               = std::max(out.stats.max_basis, dim_int);
@@ -709,7 +694,7 @@ void generate_tohpe_candidates(PolicyIterationContext& ctx, const NormalizedPoli
             out.stats.nonzero++;
             out.stats.accepted++;
             out.stats.accepted_tohpe++;
-            auto [score, tohpe] = local_pool.push(std::move(candidate));
+            auto [score, tohpe] = out.pools.tohpe_pool.push(std::move(candidate));
             (void)tohpe;
             out.svs.observe(detail::checked_int_from_index(red, "SeenValues reduction overflow"), dim_int, score);
             out.stats.max_pool_score = std::max(out.stats.max_pool_score, score);
@@ -721,7 +706,6 @@ void generate_tohpe_candidates(PolicyIterationContext& ctx, const NormalizedPoli
             update_mean_value(out.stats.mean_reduction, red, out.stats.nonzero);
         }
     });
-    out.pools.tohpe_pool.merge_from(local_pool);
 }
 
 struct SourceTraversalState {
@@ -775,20 +759,17 @@ void generate_bucket_candidates(PolicyIterationContext& ctx, const NormalizedPol
         return;
 
     auto& buckets = index.top_sum_bucket_id_sizes_scratch(traversal_limit);
-    auto  local_prefix_pool = TopKPool<ExplorationScorer>(config.tohpeprefix.pool.keep, config.escore());
-    auto  local_todd_pool  = TopKPool<ExplorationScorer>(config.todd.pool.keep, config.escore());
-    auto  local_svs        = SeenValues{};
+    auto& local_prefix_pool = out.pools.tohpeprefix_pool;
+    auto& local_todd_pool = out.pools.todd_pool;
+    SeenValues local_svs;
     Stats stats;
-    local_prefix_pool.reserve(config.tohpeprefix.pool.keep);
-    local_todd_pool.reserve(config.todd.pool.keep);
-
     std::vector<SumEntry> bucket_entries;
     bucket_entries.reserve(static_cast<std::size_t>(index.max_bucket()));
     auto& generator = ctx.get_full_gen();
 
     for (std::size_t i = 0; i < buckets.size(); ++i) {
-        const bool need_prefix = prefix_state.active(i, local_prefix_pool.size());
-        const bool need_todd   = todd_state.active(i, local_todd_pool.size());
+        const bool need_prefix = prefix_state.active(i, local_prefix_pool.raw_size());
+        const bool need_todd   = todd_state.active(i, local_todd_pool.raw_size());
         if (!need_prefix && !need_todd)
             break;
 
@@ -884,12 +865,10 @@ void generate_bucket_candidates(PolicyIterationContext& ctx, const NormalizedPol
                                 detail::checked_int_from_index(full_dim, "Todd basis dimension overflow"), coefs, src);
                 });
         }
-        local_prefix_pool.merge_from(bucket_prefix_pool);
-        local_todd_pool.merge_from(bucket_todd_pool);
+        local_prefix_pool.merge_bucket(bucket_prefix_pool, ns);
+        local_todd_pool.merge_bucket(bucket_todd_pool, ns);
     }
 
-    out.pools.tohpeprefix_pool.merge_from(local_prefix_pool);
-    out.pools.todd_pool.merge_from(local_todd_pool);
     out.svs.merge_from(local_svs);
 
     if (stats.total > 0) {
@@ -926,23 +905,37 @@ void generate_bucket_candidates(PolicyIterationContext& ctx, const NormalizedPol
 
 FinalizedActions merge_and_finalize_candidates(PolicyIterationContext& ctx, const NormalizedPolicyConfig& config,
                                                GenerationOutput& out) {
-    auto tohpe_candidates       = out.pools.tohpe_pool.release_unsorted();
-    auto tohpeprefix_candidates = out.pools.tohpeprefix_pool.release_unsorted();
-    auto todd_candidates        = out.pools.todd_pool.release_unsorted();
-    const auto all_candidates   = tohpe_candidates.size() + tohpeprefix_candidates.size() + todd_candidates.size();
-    // Do not apply final_size before canonical-state deduplication. Different
-    // coefficient vectors can produce the same parity state, so an early cap
-    // can discard a state that would have survived after deduplication.
-    auto merged_candidates = merge_source_candidates(
-        std::move(tohpe_candidates), std::move(tohpeprefix_candidates), std::move(todd_candidates), all_candidates,
-        static_cast<std::size_t>(config.tohpe.pool.reserve),
-        static_cast<std::size_t>(config.tohpeprefix.pool.reserve),
-        static_cast<std::size_t>(config.todd.pool.reserve));
-    if (!ctx.data->has_index()) {
+    // TOHPE is cheap to generate. Only materialize its raw top K, then resolve
+    // duplicates within that set and across sources before applying quotas.
+    auto tohpe = out.pools.tohpe_pool.release_unsorted();
+    if (!tohpe.empty() && !ctx.data->has_index()) {
         std::vector<Row> keys;
-        for (const auto& c : merged_candidates) if (c.is_tohpe()) keys.push_back(c.z);
+        keys.reserve(tohpe.size());
+        for (const auto& c : tohpe)
+            keys.push_back(c.z);
         ctx.get_tohpe_gen().cache_topk(keys);
     }
+
+    FinalizedActions unique;
+    unique.reserve(tohpe.size());
+    auto merge = [&](FinalizedAction&& action) {
+        auto same = std::find_if(unique.begin(), unique.end(),
+                                 [&](const FinalizedAction& a) { return a.state == action.state; });
+        if (same == unique.end())
+            unique.push_back(std::move(action));
+        else if (pool_preferred(action.candidate, same->candidate))
+            same->candidate = std::move(action.candidate);
+    };
+    std::vector<std::uint8_t> scratch;
+    for (auto& c : tohpe) {
+        auto ns = ctx.get_tohpe_gen().make(c.z, c.bucket_id);
+        auto state = canonical_parity_matrix(ns.apply(c.vec, scratch));
+        merge({std::move(c), std::move(state)});
+    }
+    for (auto* pool : {&out.pools.tohpeprefix_pool, &out.pools.todd_pool})
+        for (auto& action : pool->release())
+            merge(std::move(action));
+
     // Ranks and their denominator refer to the same complete generated
     // population, irrespective of source quotas, final_size or deduplication.
     KnobFrame final_frame = config.frame;
@@ -950,20 +943,7 @@ FinalizedActions merge_and_finalize_candidates(PolicyIterationContext& ctx, cons
     auto score_fn = config.fscore();
     score_fn.frame = &final_frame;
     const bool need_tohpe_dim  = score_fn.needs_tohpe_dim();
-    auto       get_tohpe_gen  = [&]() -> TohpeGenerator& { return ctx.get_tohpe_gen(); };
-    auto       get_full_gen   = [&]() -> FullToddGenerator& { return ctx.get_full_gen(); };
-
-    // Group equivalent parity states before applying final_size. Keep the
-    // representative with the greatest exploration score: this makes the
-    // deduplication decision independent of the final policy score and avoids
-    // averaging or retaining a weaker candidate merely because it was seen
-    // first.
-    FinalizedActions unique;
-    unique.reserve(merged_candidates.size());
-    std::vector<std::uint8_t> scratch_killed;
-    for (auto& cand : merged_candidates) {
-        auto ns    = make_candidate_nullspace(cand, get_tohpe_gen, get_full_gen);
-        auto state = canonical_parity_matrix(ns.apply(cand.vec, scratch_killed));
+    for (auto& [cand, state] : unique) {
         if (need_tohpe_dim) {
             cand.tohpe_dim = detail::checked_int_from_index(get_tohpe_basis(state).rows(),
                                                             "Candidate TOHPE dimension overflow");
@@ -971,13 +951,6 @@ FinalizedActions merge_and_finalize_candidates(PolicyIterationContext& ctx, cons
         cand.num_better_dim        = out.svs.better_dim(cand.basis_dim);
         cand.num_better_red        = out.svs.better_red(cand.reduction);
         cand.num_better_pool_score = out.svs.better_score(cand.pool_score);
-        auto same_state = std::find_if(unique.begin(), unique.end(),
-                                       [&](const FinalizedAction& action) { return action.state == state; });
-        if (same_state == unique.end()) {
-            unique.push_back(FinalizedAction{std::move(cand), std::move(state)});
-        } else if (pool_preferred(cand, same_state->candidate)) {
-            same_state->candidate = std::move(cand);
-        }
     }
 
     auto finalized = limit_unique_actions(
@@ -1029,9 +1002,9 @@ FinalizedActions merge_and_finalize_candidates(PolicyIterationContext& ctx, cons
 }
 
 Result select_and_apply_candidates(PolicyIterationContext& ctx, const NormalizedPolicyConfig& config,
-                                   FinalizedActions& finalized, const SeenValues& svs, const Stats& stats,
-                                   index_t seed) {
-    PyRNG pick_rng(seed);
+                                   FinalizedActions& finalized, const SeenValues& svs, const Stats& stats) {
+    // Distinct parent matrices need distinct softmax draws even at equal scores.
+    PyRNG pick_rng(ctx.base_seed);
     bool  is_best = (config.selection.mode == "greedy" || config.selection.mode == "best");
 
     return build_result(finalized, is_best, config.selection.count, config.selection.temperature, pick_rng, svs,
@@ -1068,7 +1041,7 @@ auto policy_iteration_impl(const std::shared_ptr<MatrixWithData>& data, PolicyCo
     generated.svs.finalize();
 
     auto finalized = merge_and_finalize_candidates(ctx, config_norm, generated);
-    auto result     = select_and_apply_candidates(ctx, config_norm, finalized, generated.svs, generated.stats, seed);
+    auto result     = select_and_apply_candidates(ctx, config_norm, finalized, generated.svs, generated.stats);
     ctx.full_gen.reset();
     return result;
 }

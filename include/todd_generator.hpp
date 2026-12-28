@@ -287,6 +287,7 @@ struct SamplingBudget {
 };
 
 struct SourcePool {
+    // TOHPE keeps raw candidates. Bucket sources keep distinct successors after the per-bucket cap.
     Int keep    = 1;
     Int reserve = 0;
 };

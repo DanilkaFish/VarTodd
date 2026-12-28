@@ -767,7 +767,9 @@ void check_policy_iteration_merges_equivalent_parity_states() {
                 stats.accepted_tohpeprefix + stats.accepted_todd > 0,
             "collision fixture must exercise multiple sources");
     const auto& mixed_chosen = mixed.chosen[0];
-    require(mixed_chosen.source == CandidateSourceTodd,
+    // In joint sampling all accepted bucket actions may belong to the prefix.
+    const auto highest_source = stats.accepted_todd ? CandidateSourceTodd : CandidateSourceTohpePrefix;
+    require(mixed_chosen.source == highest_source && mixed_chosen.pool_score == static_cast<float>(highest_source),
             "equivalent states must retain the candidate with the greatest exploration score");
     const double expected_score = 10.0 + static_cast<double>(mixed_chosen.source * mixed_chosen.source);
     require(std::abs(mixed_chosen.final_score - expected_score) < 1e-6,
@@ -1148,6 +1150,79 @@ void check_strict_population_ranks() {
             "queries at or above the maximum must have zero rank");
 }
 
+void check_softmax_selection_seed() {
+    const Matrix input = Matrix::from_npy(data_path("init_npy/gf_mult_Vandaele_wo_ancilla/gf2^4_410.npy").string());
+    auto data = std::make_shared<MatrixWithData>(input, false);
+    PolicyConfig cfg;
+    cfg.tohpe = TohpeSearch{SamplingBudget{k_all_one_hot_samples, 0, 0, 2}, SourcePool{64, 0}, 8};
+    cfg.todd.pool = SourcePool{0, 0};
+    cfg.pool = ActionPool{64};
+    cfg.selection = ActionSelection{8, "softmax", 10.0f};
+    const auto first = policy_iteration_impl(data, cfg, 37, 0);
+    const auto repeat = policy_iteration_impl(data, cfg, 37, 0);
+    const auto offset = policy_iteration_impl(data, cfg, 37, 1);
+    require(first.states.size() == 8 && first.states == repeat.states, "softmax replay must be deterministic");
+    require(first.states != offset.states, "softmax must use the matrix seed including the step offset");
+    // With all one-hot samples and no stochastic sampling, the full pool is unchanged.
+    cfg.selection.count = 64;
+    require(policy_iteration_impl(data, cfg, 37, 0).states == policy_iteration_impl(data, cfg, 37, 1).states,
+            "softmax seed fixture changed the underlying population");
+}
+
+void check_tohpe_raw_top_k() {
+    const Matrix input = Matrix::from_npy(data_path("init_npy/gf_mult_Vandaele_wo_ancilla/gf2^4_410.npy").string());
+    auto data = std::make_shared<MatrixWithData>(input, false);
+    PolicyConfig cfg;
+    cfg.selection = ActionSelection{16, "best", 0.0f};
+    cfg.pool = ActionPool{16};
+    cfg.tohpe = TohpeSearch{SamplingBudget{k_all_one_hot_samples, 32, 64, 3}, SourcePool{3, 0}, 8};
+    cfg.todd.pool = SourcePool{0, 0};
+    const auto narrow = policy_iteration_impl(data, cfg, 37, 0);
+    cfg.tohpe.pool.keep = 8;
+    const auto wide = policy_iteration_impl(data, cfg, 37, 0);
+    require(narrow.states.size() < 3 && wide.states.size() > 3,
+            "TOHPE should cap raw candidates before canonical deduplication");
+    require(narrow.stats.accepted == wide.stats.accepted, "TOHPE retention changed generation");
+}
+
+void check_distinct_source_top_k() {
+    const Matrix input = Matrix::from_npy(data_path("init_npy/gf_mult_Vandaele_wo_ancilla/gf2^4_410.npy").string());
+    for (const auto source : {CandidateSourceTohpePrefix, CandidateSourceTodd}) {
+        auto data = std::make_shared<MatrixWithData>(input, true);
+        PolicyConfig cfg;
+        // With identical reduction scores at both stages, the first K states of
+        // an untruncated search are the exact reference, including tie order.
+        constexpr int capacity = 65536;
+        cfg.selection = ActionSelection{capacity, "best", 0.0f};
+        cfg.pool = ActionPool{capacity};
+        const SamplingBudget sampling{k_all_one_hot_samples, 32, 64, 3};
+        const ZBucketSearch buckets{64, 64, 0.0f, 0.0f, 64};
+        cfg.tohpe = TohpeSearch{sampling, SourcePool{0, 0}, 8};
+        cfg.tohpeprefix = TohpePrefixSearch{sampling, SourcePool{0, 0}, 8, buckets};
+        cfg.todd = ToddSearch{sampling, SourcePool{0, 0}, 8, buckets};
+        auto& pool = source == CandidateSourceTodd ? cfg.todd.pool : cfg.tohpeprefix.pool;
+        pool.keep = capacity;
+        const auto reference = policy_iteration_impl(data, cfg, 37, 0);
+        require(reference.stats.accepted < capacity && reference.states.size() > 3,
+                "source fixture requires multiple states and an untruncated reference");
+        for (int keep : {1, 3, 8, 16}) {
+            pool.keep = keep;
+            const auto result = policy_iteration_impl(data, cfg, 37, 0);
+            require(result.stats.accepted == reference.stats.accepted &&
+                        result.stats.z_researched == reference.stats.z_researched,
+                    "distinct retention changed generation");
+            require(result.states.size() == std::min<std::size_t>(keep, reference.states.size()),
+                    "duplicates consumed source capacity");
+            for (std::size_t i = 0; i < result.states.size(); ++i) {
+                require(result.states[i] == reference.states[i] &&
+                            result.chosen[i].pool_score == reference.chosen[i].pool_score &&
+                            result.chosen[i].num_better_pool_score == reference.chosen[i].num_better_pool_score,
+                        "retained states differ from the best distinct reference states");
+            }
+        }
+    }
+}
+
 void check_sampled_policy_states() {
     const Matrix input = Matrix::from_npy(data_path("init_npy/gf_mult_Vandaele_wo_ancilla/gf2^4_410.npy").string());
     const Tensor3D signature(input);
@@ -1267,6 +1342,9 @@ int main() {
         check_sampling_primitives();
         check_sampling_coverage_and_uniqueness();
         check_sampling_extreme_budgets();
+        check_softmax_selection_seed();
+        check_tohpe_raw_top_k();
+        check_distinct_source_top_k();
         check_sampled_policy_states();
         check_strict_population_ranks();
         check_policy_population_rank_normalization();
