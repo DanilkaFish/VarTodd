@@ -7,8 +7,8 @@ population-standing terms into a bounded gate that *multiplies* the reduction
 payload instead of being added to it, so a candidate the pool already ranks
 poorly cannot buy its way back in.
 
-It also reads `max_red`, the bucket's reduction ceiling, as unrealized
-headroom: how much of what this bucket could have yielded was left behind.
+It also reads the bucket's reduction ceiling as unrealized headroom: how much
+of what this bucket could have yielded was left behind.
 """
 
 from collections.abc import Iterable
@@ -38,13 +38,14 @@ N_EVAL = 264
 def explore_score(k, p, fn):
     """Reduction against the reduction this bucket left on the table.
 
-    `max_red - red` is unrealized headroom in exact reduction counts. Passing
-    it through a log compresses the long tail so one very rich unexploited
-    bucket does not dominate the ordering, while still preferring candidates
-    that took most of what their bucket offered. This is a per-candidate
-    regret, and it has no additive expression over nred and nbucket alone.
+    `2 * bucket - red` is unrealized headroom in exact reduction counts: the
+    bucket's reduction ceiling is twice its reduction potential. Passing it
+    through a log compresses the long tail so one very rich unexploited bucket
+    does not dominate the ordering, while still preferring candidates that took
+    most of what their bucket offered. This is a per-candidate regret, and it
+    has no additive expression over red and bucket alone.
     """
-    headroom = fn.log(fn.max(k.max_red - k.red, 0.0) + 1.0)
+    headroom = fn.log(fn.max(2.0 * k.bucket - k.red, 0.0) + 1.0)
     return k.red * p.w(0) - headroom * fn.abs(p.w(1)) + k.ndim * p.w(2)
 
 
@@ -110,9 +111,7 @@ class Evaluator(BaseEvaluator):
                 SamplingBudget(one_hot=8, sparse=2, dense=0, sparse_max_weight=2),
                 SourcePool(keep=self.int_range(3, 6), reserve=1),
                 actions_per_bucket=2,
-                buckets=ZBucketSearch(
-                    min_buckets=16, max_buckets=todd_cap, limit_bucket=todd_cap
-                ),
+                buckets=ZBucketSearch(min_buckets=16, max_buckets=todd_cap, limit_bucket=todd_cap),
             )
         )
 

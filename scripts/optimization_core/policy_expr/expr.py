@@ -63,10 +63,10 @@ KNOB_NAMES: Tuple[str, ...] = (
     "nrank_score",
     "pool_size",
     "pool_tohpe",
-    "pool_prefix",
+    "pool_prefix",  # retired wire slot 20
     "pool_todd",
     "f_tohpe",
-    "f_prefix",
+    "f_prefix",  # retired wire slot 23
     "f_todd",
     "source",
     "bucket_id",
@@ -104,15 +104,13 @@ KNOB_DOC: Dict[str, str] = {
     "population_size": "number of generated positive candidates before pool truncation and state deduplication (finalization only)",
     "pool_size": "number of candidates in the finalized pool (finalization only)",
     "pool_tohpe": "how many pool candidates came from the standalone TOHPE source",
-    "pool_prefix": "how many pool candidates came from the TOHPE-prefix source",
     "pool_todd": "how many pool candidates came from the full TODD source",
     "f_tohpe": "fraction of the pool from the TOHPE source",
-    "f_prefix": "fraction of the pool from the TOHPE-prefix source",
     "f_todd": "fraction of the pool from the TODD source",
-    "source": "provenance tag: 1=tohpe, 2=tohpe-prefix, 3=todd",
-    "bucket_id": "identifier of the originating bucket",
-    "k_idx": "first index of the action pair (finalization only)",
-    "l_idx": "second index of the action pair (finalization only)",
+    "source": "provenance tag: 1=tohpe, 3=todd",
+    "bucket_id": "matrix-local bucket ID, or -1 for unindexed TOHPE",
+    "k_idx": "first TODD bucket row index, INT_MAX for TOHPE",
+    "l_idx": "second TODD bucket row index, INT_MAX for singletons or TOHPE",
     "dn": "normalizer: TOHPE dimension plus five",
     "wvwn": "legacy alias of ysize: number of rows in the parity matrix",
     "ysize": "y-vector width: number of rows in the parity matrix; nyw = yw / ysize",
@@ -133,8 +131,8 @@ _EXPLORATION_KNOBS = frozenset(
 _FINAL_ONLY_KNOBS = frozenset(
     {
         "tohpe", "ntohpe", "rank_red", "nrank_red", "rank_dim", "nrank_dim",
-        "rank_score", "nrank_score", "pool_size", "pool_tohpe", "pool_prefix",
-        "pool_todd", "f_tohpe", "f_prefix", "f_todd", "k_idx", "l_idx", "population_size",
+        "rank_score", "nrank_score", "pool_size", "pool_tohpe",
+        "pool_todd", "f_tohpe", "f_todd", "k_idx", "l_idx", "population_size",
     }
 )
 SITE_KNOBS: Dict[str, frozenset] = {
@@ -142,9 +140,8 @@ SITE_KNOBS: Dict[str, frozenset] = {
     SITE_FINAL: _EXPLORATION_KNOBS | _FINAL_ONLY_KNOBS,
 }
 
-# PolicySite values in include/policy_expr.hpp. Exploration expressions are
-# validated against the stricter inner-z site, since the same program is used
-# for both z ranking and pool ranking.
+# PolicySite values in include/policy_expr.hpp. The legacy exploration site ID is preserved.
+# Inner TOHPE Z selection uses the reduction band before pool scoring.
 SITE_CODE: Dict[str, int] = {SITE_EXPLORATION: 0, SITE_FINAL: 2}
 
 

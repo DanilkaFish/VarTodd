@@ -10,9 +10,11 @@ The ratio lives in the finalization score, which runs once per merged
 candidate; exploration stays a weighted sum so the pool fills at the usual
 rate.
 
-The inner z search never consults the exploration score -- it ranks z by
-distance to the TOHPE reduction band below -- so reading k.bucket here costs
-nothing beyond the arithmetic. The score decides what enters the pool.
+Cost note: exploration still reads k.bucket for its ordinary linear bucket
+term, and any z-varying knob there costs the inner z search its reduction-only
+fast path -- measured at roughly 4-5x per policy step. If that proves too
+expensive for the rank it buys, dropping the k.bucket term from exploration
+recovers it without touching the ratio.
 """
 
 from collections.abc import Iterable
@@ -81,9 +83,7 @@ def final_score(k, p, fn):
     the optimizer can settle anywhere between pure greedy and pure ratio rather
     than being restricted to one of them.
     """
-    # Raw over raw: nred and nbucket both carry a 1/bn factor that would
-    # cancel, so a ratio of the normalized knobs is the same quantity with a
-    # redundant division. red/bucket is what is actually wanted.
+    # Raw reduction per bucket member measures action efficiency directly.
     efficiency = k.red / fn.max(k.bucket, MIN_BUCKET)
     return (k.red * p.w(0)
             + efficiency * p.w(1)

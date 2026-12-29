@@ -219,23 +219,23 @@ void check_pool_fractions_and_ranks() {
     KnobFrame f{};
     f.pool_size   = 20.0f;
     f.pool_tohpe  = 5.0f;
-    f.pool_prefix = 3.0f;
-    f.pool_todd   = 12.0f;
+    f.pool_todd   = 15.0f;
     f.rank_red    = 4.0f;
     f.rank_dim    = 9.0f;
     f.rank_score  = 19.0f;
     f.population_size = 100.0f;
 
     require(close(make({knob(Knob::f_tohpe)}).eval(f, {}), 0.25f), "f_tohpe = pool_tohpe/pool_size");
-    require(close(make({knob(Knob::f_prefix)}).eval(f, {}), 0.15f), "f_prefix");
-    require(close(make({knob(Knob::f_todd)}).eval(f, {}), 0.6f), "f_todd");
+    require(!site_available_knobs(PolicySite::Finalization).test(static_cast<unsigned>(Knob::f_prefix)),
+            "retired feature must be unavailable");
+    require(close(make({knob(Knob::f_todd)}).eval(f, {}), 0.75f), "f_todd");
     require(close(make({knob(Knob::nrank_red)}).eval(f, {}), 0.04f), "nrank_red uses the generated population");
     require(close(make({knob(Knob::nrank_dim)}).eval(f, {}), 0.09f), "nrank_dim uses the generated population");
     require(close(make({knob(Knob::nrank_score)}).eval(f, {}), 0.19f), "nrank_score uses the generated population");
 
     f.pool_size = 0.0f;
     require(close(make({knob(Knob::nrank_red)}).eval(f, {}), 0.04f), "nrank must not depend on pool_size");
-    require(close(make({knob(Knob::f_todd)}).eval(f, {}), 12.0f), "pool fractions floor pool_size at 1");
+    require(close(make({knob(Knob::f_todd)}).eval(f, {}), f.pool_todd), "pool fractions floor pool_size at 1");
     f.population_size = 0;
     f.rank_red = 0;
     require(close(make({knob(Knob::nrank_red)}).eval(f, {}), 0), "empty population normalization must be finite");
@@ -567,7 +567,7 @@ void dump_cross_check_vectors() {
     KnobFrame f{};
     f.red = 12; f.dim = 7; f.bucket = 9; f.yw = 5; f.zw = 3; f.zsize = 8;
     f.max_red = 18; f.tohpe = 4; f.rank_red = 2; f.rank_dim = 3; f.rank_score = 1;
-    f.pool_size = 20; f.pool_tohpe = 5; f.pool_prefix = 3; f.pool_todd = 12;
+    f.pool_size = 20; f.pool_tohpe = 5; f.pool_todd = 15;
     f.population_size = 100;
     f.source = 1; f.bucket_id = 42; f.k_idx = 2; f.l_idx = 6;
 

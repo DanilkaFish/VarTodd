@@ -784,6 +784,7 @@ void TohpeGenerator::lazy_best_z_(RowCView y, index_t n, std::vector<TohpeZInfo>
             return da != db ? da < db : a.second != b.second ? a.second > b.second : a.first < b.first;
         };
         for (const auto& [key, count] : counts) {
+            if (count == 0) continue;
             if (best.size() >= n) {
                 auto da = target.distance(count), db = target.distance(best.front().second);
                 if (da > db || (da == db && (count < best.front().second ||
@@ -885,6 +886,7 @@ void TohpeGenerator::fingerprint_best_(RowCView y, index_t n, std::vector<TohpeZ
     };
     std::vector<uint32_t> best;
     for (uint32_t i=0;i<lazy_buckets_.size();++i) {
+        if (lazy_buckets_[i].count == 0) continue;
         if(best.size()<n){best.push_back(i);std::push_heap(best.begin(),best.end(),better);}
         else if(better(i,best.front())){std::pop_heap(best.begin(),best.end(),better);best.back()=i;std::push_heap(best.begin(),best.end(),better);}
     }
@@ -896,22 +898,7 @@ void TohpeGenerator::fingerprint_best_(RowCView y, index_t n, std::vector<TohpeZ
 
 FullToddGenerator::FullToddGenerator(std::shared_ptr<MatrixWithData> M) : M_{std::move(M)} {}
 
-GeneratedSolutionBasis FullToddGenerator::tohpe_prefix_kernel(RowCView z, const SumEntry* ptr, index_t len) const {
-    (void)z;
-    static thread_local PivotMap pivY;
-    Matrix basis = detail::build_transformed_tohpe_prefix(M_->tohpe_basis(), ptr, len, pivY, M_->P().rows());
-    const index_t prefix_size = basis.rows();
-    return {std::move(basis), prefix_size};
-}
-
-GeneratedSolutionBasis FullToddGenerator::solution_basis(RowCView z, const SumEntry* ptr, index_t len,
-                                                          SolutionBasisRequest request) const {
-    if (request == SolutionBasisRequest::TohpeOnly)
-        return tohpe_prefix_kernel(z, ptr, len);
-    return full_todd_kernel(z, ptr, len);
-}
-
-GeneratedSolutionBasis FullToddGenerator::full_todd_kernel(RowCView z, const SumEntry* ptr, index_t len) const {
+Matrix FullToddGenerator::full_todd_kernel(RowCView z, const SumEntry* ptr, index_t len) const {
     const auto&   ft         = M_->full_todd();
     const index_t n          = z.size();
     const index_t total_cols = checked_index_add(ft.nonpiv_cols, M_->P().rows(),
@@ -965,35 +952,18 @@ NullSpace FullToddGenerator::make(RowCView z) const {
 }
 
 NullSpace FullToddGenerator::make(RowCView z, const SumEntry* ptr, index_t len) const {
-    return make(z, ptr, len, SolutionBasisRequest::ToddOnly);
-}
-
-NullSpace FullToddGenerator::make(RowCView z, const SumEntry* ptr, index_t len, SolutionBasisRequest request) const {
-    auto generated = solution_basis(z, ptr, len, request);
+    auto basis = full_todd_kernel(z, ptr, len);
 #ifndef NDEBUG
-    assert(rows_are_linearly_independent(generated.basis));
+    assert(rows_are_linearly_independent(basis));
 #endif
-    return NullSpace(M_, std::make_unique<ToddWitness>(M_, Row(z), ptr, len, std::move(generated.basis)),
-                     generated.tohpe_prefix_size);
-}
-
-NullSpace FullToddGenerator::make_tohpe_prefix(RowCView z, const SumEntry* ptr, index_t len) const {
-    return make(z, ptr, len, SolutionBasisRequest::TohpeOnly);
+    return NullSpace(M_, std::make_unique<ToddWitness>(M_, Row(z), ptr, len, std::move(basis)));
 }
 
 NullSpace FullToddGenerator::make(index_t row) const {
     Row                   z = M_->P()[row];
     std::vector<SumEntry> entries;
     M_->index().materialize_bucket(M_->index().single_id()[static_cast<std::size_t>(row)], entries);
-    const auto len = static_cast<index_t>(entries.size());
-    auto generated = full_todd_kernel(z, entries.data(), len);
-#ifndef NDEBUG
-    assert(rows_are_linearly_independent(generated.basis));
-#endif
-    return NullSpace(M_,
-                     std::make_unique<ToddWitness>(M_, std::move(z), entries.data(), len,
-                                                    std::move(generated.basis)),
-                     generated.tohpe_prefix_size);
+    return make(z.cview(), entries.data(), static_cast<index_t>(entries.size()));
 }
 
 NullSpace FullToddGenerator::make(index_t row1, index_t row2) const {
@@ -1001,15 +971,7 @@ NullSpace FullToddGenerator::make(index_t row1, index_t row2) const {
     z ^= M_->P()[row2];
     std::vector<SumEntry> entries;
     M_->index().materialize_bucket(M_->index().pair_bucket_id(row1, row2), entries);
-    const auto len = static_cast<index_t>(entries.size());
-    auto generated = full_todd_kernel(z, entries.data(), len);
-#ifndef NDEBUG
-    assert(rows_are_linearly_independent(generated.basis));
-#endif
-    return NullSpace(M_,
-                     std::make_unique<ToddWitness>(M_, std::move(z), entries.data(), len,
-                                                    std::move(generated.basis)),
-                     generated.tohpe_prefix_size);
+    return make(z.cview(), entries.data(), static_cast<index_t>(entries.size()));
 }
 
 } // namespace todd

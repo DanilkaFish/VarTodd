@@ -22,15 +22,12 @@ try:
     from pyvartodd.Release.pyvartodd import (  # type: ignore
         ActionPool,
         ActionSelection,
-        ExplorationScore,
-        FinalizationScore,
         Matrix,
         PolicyConfig,
         PolicyScores,
         SamplingBudget,
         SourcePool,
         ToddSearch,
-        TohpePrefixSearch,
         TohpeSearch,
         ZBucketSearch,
         policy_iteration,
@@ -39,15 +36,12 @@ except ModuleNotFoundError:
     from pyvartodd.pyvartodd import (  # type: ignore
         ActionPool,
         ActionSelection,
-        ExplorationScore,
-        FinalizationScore,
         Matrix,
         PolicyConfig,
         PolicyScores,
         SamplingBudget,
         SourcePool,
         ToddSearch,
-        TohpePrefixSearch,
         TohpeSearch,
         ZBucketSearch,
         policy_iteration,
@@ -145,18 +139,13 @@ def _policy_config(args: argparse.Namespace, *, stage: str) -> PolicyConfig:
         sparse_max_weight=args.todd_sampling[3],
     )
     return PolicyConfig(
-        scores=PolicyScores(
-            exploration=ExplorationScore(weights=[1.0, 0.0, 0.0, 0.0, 0.0], pow=1.0),
-            final=FinalizationScore(weights=[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], pow=1.0),
-        ),
+        scores=PolicyScores(),
         selection=ActionSelection(count=1, mode="best", temperature=0.0),
         pool=ActionPool(final_size=1),
-        tohpe=TohpeSearch(pool=SourcePool(keep=1, reserve=0)),
-        tohpeprefix=TohpePrefixSearch(
+        tohpe=TohpeSearch(
             sampling=tohpe_sampling,
             pool=SourcePool(keep=pool_size, reserve=0),
-            actions_per_bucket=args.tohpe_z_choices,
-            buckets=ZBucketSearch(min_buckets=args.z_min_buckets, max_buckets=args.z_max_buckets),
+            z_choices=args.tohpe_z_choices,
         ),
         todd=ToddSearch(
             sampling=todd_sampling,

@@ -46,7 +46,7 @@ TARGET_MAX_RED = 4
 def explore_score(k, p, fn):
     """Saturating reduction reward, plus a sparsity preference.
 
-    tanh(nred * gain) flattens once a candidate is clearly good, so the pool
+    tanh(red * gain) flattens once a candidate is clearly good, so the pool
     stops spending its capacity separating two large reductions and keeps
     discriminating among the many small ones -- which is where a beam of two
     actually has a choice to make. p.w(1) is inside the tanh, so the optimizer

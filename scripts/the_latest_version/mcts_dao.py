@@ -13,7 +13,6 @@ from node import (
     SamplingBudget,
     SourcePool,
     ToddSearch,
-    TohpePrefixSearch,
     TohpeSearch,
     ZBucketSearch,
 )
@@ -54,7 +53,7 @@ class Path:
         new_path.x0s = self.x0s + [deepcopy(x0)]
         new_path.ranks_thr = deepcopy(self.ranks_thr)
         return new_path
-        
+
     def branch_path_at(self, rank_thr: int):
         node = self.final_node
         if node is None:
@@ -238,10 +237,14 @@ class Path:
             ("tohpe_pool", fmt_source_pool(tohpe.pool)),
             ("todd_pool", fmt_source_pool(todd.pool)),
             ("tohpe_z_choices", _as_int(tohpe.z_choices)),
+            ("target_min_red", _as_int(getattr(tohpe, "target_min_red", 2))),
+            ("target_max_red", _as_int(getattr(tohpe, "target_max_red", 8))),
             ("todd_actions_per_bucket", _as_int(todd.actions_per_bucket)),
             ("todd_z_min_buckets", _as_int(todd_buckets.min_buckets)),
             ("todd_z_max_buckets", _as_int(todd_buckets.max_buckets)),
             ("todd_z_limit_bucket", _as_int(todd_buckets.limit_bucket)),
+            ("todd_z_temperature", _as_float(todd_buckets.temperature)),
+            ("todd_z_random_fraction", _as_float(todd_buckets.random_fraction)),
             ("pool_scores", self._format_score(scores.exploration, scores.exploration_params)),
             ("final_scores", self._format_score(scores.final, scores.final_params)),
         ]
@@ -289,6 +292,8 @@ class Path:
         tohpe_sampling_label = values.get("tohpe_sampling", "oh:all/sp:0/de:32/w:2")
         todd_samples = values.get("todd_sampling", "oh:all/sp:0/de:32/w:2")
         tohpe_z_choices = values.get("tohpe_z_choices", "8")
+        target_min_red = values.get("target_min_red", "2")
+        target_max_red = values.get("target_max_red", "8")
         todd_actions_per_bucket = values.get("todd_actions_per_bucket", "4")
         todd_min_z = values.get("todd_z_min_buckets", "32")
         todd_max_z = values.get("todd_z_max_buckets", "0")
@@ -301,9 +306,13 @@ class Path:
             f"pool=final:{final_pool}/tohpe:{tohpe_pool}/todd:{todd_pool} "
             f"samples=tohpe:{tohpe_sampling_label}/todd:{todd_samples} "
             f"tohpe_z_choices:{tohpe_z_choices} "
+            f"target_red:{target_min_red}..{target_max_red} "
             f"z_buckets=todd:{todd_min_z}..{todd_max_z}/{todd_limit_z} "
             f"diversity=todd_actions_per_bucket:{todd_actions_per_bucket}"
         )
+        if float(values.get("todd_z_temperature", 0)) or float(values.get("todd_z_random_fraction", 0)):
+            line += (f" z_temperature:{values.get('todd_z_temperature', '0')}"
+                     f" random_fraction:{values.get('todd_z_random_fraction', '0')}")
         if include_scores:
             line += f" scores={Path._profile_scores_str(snapshot)}"
         return line
@@ -598,6 +607,20 @@ class Path:
         parts.append(
             f"src=H:{cls._num(Path._mean(tohpe))}/T:{cls._num(Path._mean(todd))}"
         )
+        # y-sampling mode of the actions actually taken in this band.
+        merged_src: Dict[str, int] = {}
+        for g in band:
+            for key, count in (g.get("src_counts") or {}).items():
+                merged_src[key] = merged_src.get(key, 0) + int(count)
+        # The three modes are always printed, zeros included: "dense:0" next to a
+        # configured dense budget is the evidence that the expensive mode bought
+        # nothing, and an absent key would be indistinguishable from a mode that
+        # was never requested.
+        order = ["oh", "sparse", "dense"]
+        keys = order + [k for k in sorted(merged_src) if k not in order]
+        parts.append(
+            "ysrc=" + "/".join(f"{k}:{merged_src.get(k, 0)}" for k in keys)
+        )
         if pool_h or pool_t:
             visible_pool = [
                 float(h) + float(t)
@@ -650,15 +673,19 @@ class Path:
                 "basis_max": [],
                 "bucket": [],
                 "accepted_tohpe": [],
-                "accepted_tohpeprefix": [],
                 "accepted_todd": [],
                 "researched_z": [],
-                "researched_z_tohpeprefix": [],
                 "researched_z_todd": [],
                 "pool_size": [],
                 "pool_tohpe_size": [],
-                "pool_tohpeprefix_size": [],
                 "pool_todd_size": [],
+                # Counts of the y-sampling mode that produced each taken
+                # action (cand.src: "oh" | "sparse" | "dense"). This says which
+                # sampling budget the descent actually used, not which was
+                # configured -- a dense=0 policy can never show dense here, and
+                # a policy that requests dense but never selects one is paying
+                # for expressivity the descent is not using.
+                "src_counts": {},
                 "missing_stats": 0,
             }
 
@@ -684,14 +711,12 @@ class Path:
                     dim_lt5_split_seen = True
 
                 pool_tohpe_for_split = self._safe_float_attr(cand, "pool_tohpe_size")
-                pool_tohpeprefix_for_split = self._safe_float_attr(cand, "pool_tohpeprefix_size")
                 pool_todd_for_split = self._safe_float_attr(cand, "pool_todd_size")
                 if (
                     not todd_pool_split_seen
                     and pool_tohpe_for_split is not None
-                    and pool_tohpeprefix_for_split is not None
                     and pool_todd_for_split is not None
-                    and pool_todd_for_split > pool_tohpe_for_split + pool_tohpeprefix_for_split
+                    and pool_todd_for_split > pool_tohpe_for_split
                 ):
                     split_reasons.append("todd_pool_gt_tohpe")
                     todd_pool_split_seen = True
@@ -714,15 +739,17 @@ class Path:
             if max_basis is not None:
                 group["basis_max"].append(max_basis)
             group["bucket"].append(float(cand.bucket_size))
-            for attr_name in ("pool_size", "pool_tohpe_size", "pool_tohpeprefix_size", "pool_todd_size"):
+            for attr_name in ("pool_size", "pool_tohpe_size", "pool_todd_size"):
                 value = self._safe_float_attr(cand, attr_name)
                 if value is not None:
                     group[attr_name].append(value)
             accepted_tohpe = float(stats.accepted_tohpe)
-            accepted_tohpeprefix = float(stats.accepted_tohpeprefix)
             accepted_todd = float(stats.accepted_todd)
+            src = getattr(cand, "src", None)
+            if src:
+                key = str(src)
+                group["src_counts"][key] = group["src_counts"].get(key, 0) + 1
             group["accepted_tohpe"].append(accepted_tohpe)
-            group["accepted_tohpeprefix"].append(accepted_tohpeprefix)
             group["accepted_todd"].append(accepted_todd)
             researched_z = getattr(node.incoming, "total", None)
             if researched_z is None:
@@ -730,25 +757,9 @@ class Path:
             if researched_z is None:
                 researched_z = getattr(stats, "total", 0)
             group["researched_z"].append(float(researched_z or 0))
-            researched_z_tohpeprefix = self._safe_float_attr(
-                stats,
-                "z_researched_tohpeprefix",
-            )
-            researched_z_todd = self._safe_float_attr(
-                stats,
-                "z_researched_todd",
-            )
+            researched_z_todd = self._safe_float_attr(stats, "z_researched_todd")
             if researched_z_todd is None:
-                # Native Stats currently exposes only the shared traversal
-                # counter. With the supported prefix-disabled policy this is
-                # exactly the number of TODD buckets researched.
-                researched_z_todd = self._safe_float_attr(
-                    stats,
-                    "z_researched",
-                )
-            group["researched_z_tohpeprefix"].append(
-                float(researched_z_tohpeprefix or 0)
-            )
+                researched_z_todd = getattr(stats, "z_researched", researched_z)
             group["researched_z_todd"].append(float(researched_z_todd or 0))
 
         return groups
@@ -886,6 +897,8 @@ def _as_z_bucket_search(x: Any) -> ZBucketSearch:
         return ZBucketSearch(
             min_buckets=_as_int(x.get("min_buckets", 32)),
             max_buckets=_as_int(x.get("max_buckets", 0)),
+            temperature=_as_float(x.get("temperature", 0.0)),
+            random_fraction=_as_float(x.get("random_fraction", 0.0)),
             limit_bucket=_as_int(x.get("limit_bucket", -1)),
         )
     raise TypeError(f"expected ZBucketSearch or mapping, got {type(x).__name__}")
@@ -899,21 +912,10 @@ def _as_tohpe_search(x: Any) -> TohpeSearch:
             sampling=_as_sampling_budget(x.get("sampling", SamplingBudget())),
             pool=_as_source_pool(x.get("pool", SourcePool(keep=2, reserve=0))),
             z_choices=_as_int(x.get("z_choices", 8)),
+            target_min_red=_as_int(x.get("target_min_red", 1)),
+            target_max_red=_as_int(x.get("target_max_red", 2**31 - 1)),
         )
     raise TypeError(f"expected TohpeSearch or mapping, got {type(x).__name__}")
-
-
-def _as_tohpeprefix_search(x: Any) -> TohpePrefixSearch:
-    if isinstance(x, TohpePrefixSearch):
-        return x
-    if isinstance(x, Mapping):
-        return TohpePrefixSearch(
-            sampling=_as_sampling_budget(x.get("sampling", SamplingBudget())),
-            pool=_as_source_pool(x.get("pool", SourcePool(keep=0, reserve=0))),
-            actions_per_bucket=_as_int(x.get("actions_per_bucket", 4)),
-            buckets=_as_z_bucket_search(x.get("buckets", ZBucketSearch())),
-        )
-    raise TypeError(f"expected TohpePrefixSearch or mapping, got {type(x).__name__}")
 
 
 def _as_todd_search(x: Any) -> ToddSearch:
@@ -1061,19 +1063,6 @@ def _default_tohpe_search() -> TohpeSearch:
     )
 
 
-def _default_tohpeprefix_search() -> TohpePrefixSearch:
-    return TohpePrefixSearch(
-        sampling=SamplingBudget(one_hot="all", sparse=0, dense=32, sparse_max_weight=2),
-        pool=SourcePool(keep=0, reserve=0),
-        actions_per_bucket=4,
-        buckets=ZBucketSearch(
-            min_buckets=32,
-            max_buckets=0,
-            limit_bucket=-1,
-        ),
-    )
-
-
 def _default_todd_search() -> ToddSearch:
     return ToddSearch(
         sampling=SamplingBudget(one_hot="all", sparse=0, dense=32, sparse_max_weight=2),
@@ -1097,16 +1086,23 @@ class ModeDao:
     tohpe: RankSchedule[TohpeSearch] = field(
         default_factory=lambda: RankSchedule.constant(_default_tohpe_search())
     )
-    tohpeprefix: RankSchedule[TohpePrefixSearch] = field(
-        default_factory=lambda: RankSchedule.constant(_default_tohpeprefix_search())
-    )
     todd: RankSchedule[ToddSearch] = field(
         default_factory=lambda: RankSchedule.constant(_default_todd_search())
     )
 
+    def __setstate__(self, state):
+        # Older slotted ModeDao pickles include a disabled third source.
+        values = state[1] if isinstance(state, tuple) else state
+        for name, value in values.items():
+            if name == "tohpeprefix":
+                if any(s.pool.keep > 0 or s.pool.reserve > 0 for _, s in value.points):
+                    raise ValueError("This saved policy requires the removed TOHPEprefix source")
+                continue
+            setattr(self, name, value)
+
     @staticmethod
     def from_dict(d: Mapping[str, Any]) -> "ModeDao":
-        supported_keys = {"scores", "selection", "pool", "tohpe", "tohpeprefix", "todd"}
+        supported_keys = {"scores", "selection", "pool", "tohpe", "todd"}
         unsupported_keys = sorted(key for key in d if key not in supported_keys)
         if unsupported_keys:
             raise ValueError(
@@ -1118,9 +1114,6 @@ class ModeDao:
             selection=_converted_rank_schedule(d.get("selection", _default_action_selection()), _as_action_selection),
             pool=_converted_rank_schedule(d.get("pool", _default_action_pool()), _as_action_pool),
             tohpe=_converted_rank_schedule(d.get("tohpe", _default_tohpe_search()), _as_tohpe_search),
-            tohpeprefix=_converted_rank_schedule(
-                d.get("tohpeprefix", _default_tohpeprefix_search()), _as_tohpeprefix_search
-            ),
             todd=_converted_rank_schedule(d.get("todd", _default_todd_search()), _as_todd_search),
         )
 
@@ -1137,7 +1130,6 @@ class ModeDao:
             "selection": selection,
             "pool": _as_action_pool(self.pool.at(depth)),
             "tohpe": _as_tohpe_search(self.tohpe.at(depth)),
-            "tohpeprefix": _as_tohpeprefix_search(self.tohpeprefix.at(depth)),
             "todd": _as_todd_search(self.todd.at(depth)),
         }
 

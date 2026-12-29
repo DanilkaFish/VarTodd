@@ -13,6 +13,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <unordered_map>
 #include <vector>
 
 namespace todd {
@@ -122,10 +123,9 @@ inline bool insert_into_y_basis(Row& y, Matrix& basis, PivotMap& pivY) {
     return false;
 }
 
-inline Matrix build_transformed_tohpe_prefix(const Matrix& tohpe, const SumEntry* ptr, index_t len,
+inline Matrix build_transformed_tohpe_basis(const Matrix& tohpe, const SumEntry* ptr, index_t len,
                                            PivotMap& pivY, index_t y_width) {
-    // A zero-dimensional prefix still lives in the full y space. In particular,
-    // legacy callers may pass a default 0x0 matrix as an empty prefix.
+    // Transform the TOHPE basis first to preserve the full TODD sampling order.
     Matrix basis(0, y_width);
     basis.reserve_rows(tohpe.rows());
     pivY.reset(static_cast<std::size_t>(y_width));
@@ -139,20 +139,15 @@ inline Matrix build_transformed_tohpe_prefix(const Matrix& tohpe, const SumEntry
 }
 } // namespace detail
 
-struct GeneratedSolutionBasis {
-    Matrix  basis;
-    index_t tohpe_prefix_size = 0;
-};
-
 template <class FillRow>
-GeneratedSolutionBasis solve_and_build_solution_basis_generated(index_t rows, index_t cols, index_t divider,
-                                                                const Matrix& tohpe, const SumEntry* ptr, index_t len,
-                                                                FillRow&& fill_row) {
+Matrix solve_and_build_solution_basis_generated(index_t rows, index_t cols, index_t divider,
+                                                const Matrix& tohpe, const SumEntry* ptr, index_t len,
+                                                FillRow&& fill_row) {
     if (divider > cols)
         throw std::invalid_argument("solve_and_build_solution_basis_generated: divider > cols");
     const index_t nY = cols - divider;
     if (nY == 0)
-        return {Matrix(0, 0), 0};
+        return Matrix(0, 0);
     if (tohpe.rows() != 0 && tohpe.cols() != nY)
         throw std::invalid_argument("solve_and_build_solution_basis_generated: tohpe width mismatch");
 
@@ -160,13 +155,12 @@ GeneratedSolutionBasis solve_and_build_solution_basis_generated(index_t rows, in
     static thread_local PivotMap pivY;
 
     pivA.reset(static_cast<std::size_t>(divider));
-    Matrix basis = detail::build_transformed_tohpe_prefix(tohpe, ptr, len, pivY, nY);
+    Matrix basis = detail::build_transformed_tohpe_basis(tohpe, ptr, len, pivY, nY);
     Matrix pivot_rows(0, cols);
     Row    row(cols);
 
     const index_t full_rank = nY;
     pivot_rows.reserve_rows(std::min(rows, divider));
-    const index_t tohpe_prefix_size = basis.rows();
     for (index_t i = 0; i < rows && basis.rows() < full_rank; ++i) {
         row.reset();
         fill_row(i, row.view());
@@ -195,7 +189,7 @@ GeneratedSolutionBasis solve_and_build_solution_basis_generated(index_t rows, in
         detail::apply_solution_transform(y, ptr, len);
         detail::insert_into_y_basis(y, basis, pivY);
     }
-    return {std::move(basis), tohpe_prefix_size};
+    return basis;
 }
 
 struct HashKeyHash {
@@ -282,6 +276,8 @@ class BucketLengths {
 
 } // namespace detail
 
+class PyRNG;
+
 // Index row and row-pair sums by the resulting GF(2) vector.
 class ToddIndex {
   public:
@@ -301,8 +297,32 @@ class ToddIndex {
     }
     std::size_t bucket_length_bytes() const noexcept { return bucket_len_.count_bytes(); }
 
-    std::vector<BucketIdSize>&                sum_bucket_id_sizes_scratch() const;
-    std::vector<BucketIdSize>&                top_sum_bucket_id_sizes_scratch(std::size_t max_count) const;
+    // Per-iteration cursor. Only buckets with collisions have explicit ID lists.
+    class BucketOrder {
+      public:
+        BucketOrder(const ToddIndex& index, double temperature, double random_fraction, PyRNG& rng);
+        BucketIdSize next();
+
+      private:
+        struct Group {
+            std::uint32_t size;
+            std::vector<std::uint32_t> ids;
+            std::size_t remaining;
+            double weight;
+        };
+        const ToddIndex& index_;
+        PyRNG& rng_;
+        double temperature_;
+        double random_fraction_;
+        std::vector<Group> groups_;
+        std::uint32_t weight_base_ = 0;
+        std::uint32_t next_singleton_ = 0;
+        std::unordered_map<std::uint32_t, std::uint32_t> swaps_;
+
+        std::size_t choose_group(bool uniform);
+        std::uint32_t take_singleton(std::uint32_t pos, std::uint32_t last);
+    };
+
     const std::vector<std::uint32_t>&         single_id() const noexcept { return single_id_; }
     std::uint32_t pair_bucket_id(index_t i, index_t j) const noexcept {
         assert(i != j);
@@ -326,7 +346,6 @@ class ToddIndex {
     std::vector<std::size_t>                                          pair_row_off_;
     detail::BucketLengths                                             bucket_len_;
     index_t                                                           max_bucket_{};
-    mutable std::vector<BucketIdSize>                                 scratch_bucket_id_sizes_;
     std::size_t                                                       lookup_mask_{};
     std::uint32_t                                                     slot_id_mask_{};
     unsigned                                                          slot_id_bits_{};

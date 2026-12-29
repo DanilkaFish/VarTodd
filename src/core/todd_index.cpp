@@ -1,4 +1,8 @@
 #include "todd_index.hpp"
+#include "random.hpp"
+
+#include <cmath>
+#include <map>
 
 #include <algorithm>
 #include <bit>
@@ -349,57 +353,96 @@ std::size_t ToddIndex::storage_bytes() const noexcept {
            vector_storage_bytes(pair_id_) + vector_storage_bytes(lookup_slots_) +
            vector_storage_bytes(representative_pos_) + vector_storage_bytes(pair_row_off_) +
            bucket_len_.storage_bytes() + vector_storage_bytes(duplicate_buckets_) +
-           vector_storage_bytes(duplicate_positions_) + vector_storage_bytes(scratch_bucket_id_sizes_);
+           vector_storage_bytes(duplicate_positions_);
 }
 
-std::vector<ToddIndex::BucketIdSize>& ToddIndex::sum_bucket_id_sizes_scratch() const {
-    scratch_bucket_id_sizes_.clear();
-    scratch_bucket_id_sizes_.reserve(bucket_len_.size());
-    bucket_len_.with_values([&](const auto& lengths) {
-        for (std::uint32_t id = 0; id < lengths.size(); ++id)
-            scratch_bucket_id_sizes_.emplace_back(id, static_cast<std::uint32_t>(lengths[id]));
-    });
-    return scratch_bucket_id_sizes_;
+ToddIndex::BucketOrder::BucketOrder(const ToddIndex& index, double temperature, double random_fraction, PyRNG& rng)
+    : index_(index), rng_(rng), temperature_(temperature), random_fraction_(random_fraction) {
+    // Duplicate records are already sorted by ID. Pop from the back for
+    // ascending tie order. The often quadratic singleton group stays implicit.
+    std::map<std::uint32_t, std::vector<std::uint32_t>> by_size;
+    for (auto it = index.duplicate_buckets_.rbegin(); it != index.duplicate_buckets_.rend(); ++it)
+        by_size[it->end - it->begin + 1].push_back(it->id);
+    const auto singles = index.buckets_num() - index.duplicate_buckets_.size();
+    if (singles)
+        groups_.push_back({1, {}, singles, 1.0});
+    for (auto& [size, ids] : by_size) {
+        const auto count = ids.size();
+        groups_.push_back({size, std::move(ids), count, 1.0});
+    }
 }
 
-std::vector<ToddIndex::BucketIdSize>& ToddIndex::top_sum_bucket_id_sizes_scratch(std::size_t max_count) const {
-    scratch_bucket_id_sizes_.clear();
-    const std::size_t N = bucket_len_.size();
-    if (N == 0 || max_count == 0)
-        return scratch_bucket_id_sizes_;
+std::size_t ToddIndex::BucketOrder::choose_group(bool uniform) {
+    if (groups_.size() == 1 || (!uniform && temperature_ == 0))
+        return groups_.size() - 1;
 
-    const std::size_t cap = std::min(N, max_count);
-    bucket_len_.with_values([&](const auto& lengths) {
-        auto better = [&](std::size_t a, std::size_t b) {
-            return lengths[a] != lengths[b] ? lengths[a] > lengths[b] : a < b;
-        };
-
-        std::vector<std::size_t> idx;
-        if (cap == N) {
-            idx.resize(N);
-            for (std::size_t i = 0; i < N; ++i)
-                idx[i] = i;
-            std::sort(idx.begin(), idx.end(), better);
-        } else {
-            idx.reserve(cap);
-            for (std::size_t id = 0; id < N; ++id) {
-                if (idx.size() < cap) {
-                    idx.push_back(id);
-                    std::push_heap(idx.begin(), idx.end(), better);
-                } else if (better(id, idx.front())) {
-                    std::pop_heap(idx.begin(), idx.end(), better);
-                    idx.back() = id;
-                    std::push_heap(idx.begin(), idx.end(), better);
-                }
-            }
-            std::sort(idx.begin(), idx.end(), better);
-        }
-
-        scratch_bucket_id_sizes_.reserve(idx.size());
-        for (auto id : idx)
-            scratch_bucket_id_sizes_.emplace_back(static_cast<std::uint32_t>(id),
-                                                  static_cast<std::uint32_t>(lengths[id]));
-    });
-    return scratch_bucket_id_sizes_;
+    // Sequential weighted draws without replacement give the same distribution
+    // as Gumbel ranking log(1+size), with no per-bucket logarithms or sorting.
+    if (!uniform && weight_base_ != groups_.back().size) {
+        weight_base_ = groups_.back().size;
+        for (auto& g : groups_)
+            g.weight = std::exp((std::log1p(g.size) - std::log1p(weight_base_)) / temperature_);
+    }
+    auto mass = [uniform](const Group& g) { return g.remaining * (uniform ? 1.0 : g.weight); };
+    double total = 0;
+    for (const auto& g : groups_)
+        total += mass(g);
+    double draw = rng_.rand_double(0, total);
+    for (std::size_t i = 0; i + 1 < groups_.size(); ++i) {
+        draw -= mass(groups_[i]);
+        if (draw < 0)
+            return i;
+    }
+    return groups_.size() - 1;
 }
+
+std::uint32_t ToddIndex::BucketOrder::take_singleton(std::uint32_t pos, std::uint32_t last) {
+    if (temperature_ == 0 && random_fraction_ == 0) {
+        while (index_.bucket_size(next_singleton_) != 1)
+            ++next_singleton_;
+        return next_singleton_++;
+    }
+    // Sparse Fisher-Yates over singleton ordinals. Only visited positions
+    // need storage, even when the hard limit is unbounded.
+    auto ordinal = [&](std::uint32_t i) {
+        auto it = swaps_.find(i);
+        return it == swaps_.end() ? i : it->second;
+    };
+    const auto& dup = index_.duplicate_buckets_;
+    const auto rank = index_.buckets_num() - dup.size() - 1 - ordinal(pos);
+    if (pos != last)
+        swaps_[pos] = ordinal(last);
+    swaps_.erase(last);
+    // Before duplicate record i there are exactly id[i] - i singletons.
+    std::size_t lo = 0, hi = dup.size();
+    while (lo < hi) {
+        const auto mid = lo + (hi - lo) / 2;
+        if (dup[mid].id - mid <= rank)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return static_cast<std::uint32_t>(rank + lo);
+}
+
+ToddIndex::BucketIdSize ToddIndex::BucketOrder::next() {
+    assert(!groups_.empty());
+    const bool uniform = random_fraction_ > 0 && rng_.rand_double(0, 1) < random_fraction_;
+    const auto i = choose_group(uniform);
+    auto& group = groups_[i];
+    const auto size = group.size;
+    const auto last = static_cast<std::uint32_t>(--group.remaining);
+    const auto pos = (uniform || temperature_ > 0) ? static_cast<std::uint32_t>(rng_.rand_int(0, last)) : last;
+    std::uint32_t id;
+    if (size == 1) {
+        id = take_singleton(pos, last);
+    } else {
+        id = group.ids[pos];
+        group.ids[pos] = group.ids[last];
+    }
+    if (!group.remaining)
+        groups_.erase(groups_.begin() + i);
+    return {id, size};
+}
+
 } // namespace todd

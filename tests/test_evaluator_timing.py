@@ -36,6 +36,28 @@ def make_evaluator(best_rank=1000):
 
 
 class EvaluatorTimingTests(unittest.TestCase):
+    def test_beam_uses_final_score_and_reproducible_ties(self):
+        def child(rank, score):
+            return SimpleNamespace(state=SimpleNamespace(rows=rank),
+                                   incoming=SimpleNamespace(cand=SimpleNamespace(final_score=score)))
+
+        children = [child(8, 0.1), child(9, 1.0), child(10, 1.0)]
+        winners = []
+        for seed in range(12):
+            picked = Todd._sample_beam(children, 1, seed, 3)
+            self.assertEqual(picked, Todd._sample_beam(children, 1, seed, 3))
+            winners.append(picked[0].state.rows)
+        self.assertEqual(set(winners), {9, 10})
+
+    def test_equal_rank_keeps_seed_of_first_saved_path(self):
+        evaluator = make_evaluator()
+        node = SimpleNamespace(state=SimpleNamespace(rows=8))
+        evaluator._record_run_result(71, node, (1, 1), [], discovered_at=101.0)
+        self.assertEqual(len(evaluator.best_paths), 1)
+        evaluator._record_run_result(73, node, (1, 1), [], discovered_at=102.0)
+        self.assertEqual(evaluator.best_seed, 71)
+        self.assertIs(evaluator._pick_path_for_save(), evaluator.best_paths[0])
+
     def test_todd_report_without_timing_keeps_legacy_tuple_shape(self):
         root = SimpleNamespace(state=SimpleNamespace(rows=10))
         dao = SimpleNamespace()

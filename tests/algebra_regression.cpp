@@ -174,7 +174,6 @@ void small_matrix(const std::vector<U>& p, std::size_t n, int mode) {
         auto basis = unpack(ns.basis());
         auto reduced = basis;
         require(reduce(reduced, m).size() == basis.size(), "TODD basis is dependent");
-        require(ns.tohpe_prefix_size() <= ns.basis().rows(), "invalid compact prefix dimension");
         std::vector<U> delta(m);
         for (std::size_t i = 0; i < m; ++i) delta[i] = cubic(p[i] ^ z, n) ^ cubic(p[i], n) ^ cubic(z, n);
         std::set<std::set<U>> expected, actual;
@@ -235,8 +234,8 @@ void split_solver() {
                 [&](index_t i, RowView row) { assign(row, a[i]); });
             Matrix copy(a);
             auto materialized = solve_and_build_solution_basis(copy, divider, empty, nullptr, 0);
-            require(generated.basis.cols() == width && materialized.cols() == width, "split solver lost output width");
-            require(same_span(unpack(generated.basis), expected, width), "generated split solver misses a dependency");
+            require(generated.cols() == width && materialized.cols() == width, "split solver lost output width");
+            require(same_span(unpack(generated), expected, width), "generated split solver misses a dependency");
             require(same_span(unpack(materialized), expected, width), "materialized split solver misses a dependency");
         }
 }

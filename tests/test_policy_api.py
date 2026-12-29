@@ -12,7 +12,7 @@ from policy_expr.expr import Knobs
 
 class TestTracing(unittest.TestCase):
     def test_reduction_interface_uses_raw_features(self):
-        for name in ("bn", "nred", "nbucket", "nmax_red"):
+        for name in ("bn", "nred", "nbucket", "nmax_red", "pool_prefix", "f_prefix"):
             self.assertNotIn(name, describe_knobs())
 
         @policy.exploration
@@ -23,7 +23,7 @@ class TestTracing(unittest.TestCase):
         self.assertAlmostEqual(raw_features.bind([2.0, 3.0]).evaluate(red=4, bucket=5), 23.0)
 
     def test_removed_knobs_fail_at_authoring(self):
-        for name in ("bn", "nred", "nbucket", "nmax_red"):
+        for name in ("bn", "nred", "nbucket", "nmax_red", "pool_prefix", "f_prefix"):
             with self.assertRaises(PolicyError):
                 getattr(Knobs("exploration"), name)
 
