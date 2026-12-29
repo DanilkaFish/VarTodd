@@ -29,4 +29,11 @@ class TestFieldMultiplication(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    import sys
+    if "--powers" in sys.argv:
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from verify_gf import main
+        main()
+    else:
+        unittest.main()
