@@ -46,6 +46,7 @@ enum CandidateSource : Int {
 struct Candidate {
     static constexpr std::uint32_t no_bucket_id = std::numeric_limits<std::uint32_t>::max();
 
+    std::uint64_t tie_key = 0;
     Row           vec;
     Row           z;
     float         final_score            = 0.0f;
@@ -166,6 +167,13 @@ struct Result {
     std::vector<CandidateExport> chosen;
     std::vector<Matrix>          states;
 
+    // Ordered neutral prefix shared by all improving successors. Empty for
+    // direct moves and unsuccessful walks. chosen describes the last expansion.
+    std::vector<Matrix> neutral_states;
+    std::vector<CandidateExport> neutral_actions;
+    index_t neutral_trials = 0;
+    index_t neutral_z_researched = 0;
+    index_t neutral_revisits = 0;
     Stats         stats;
     std::uint64_t seed{};
 };
@@ -271,6 +279,8 @@ struct ActionSelection {
 
 struct ActionPool {
     Int final_size = 16;
+    Int neutral_trials = 0; // maximum consecutive neutral steps before giving up
+    Int neutral_pool = -1;  // local witness reservoir, -1 follows neutral_trials
 };
 
 struct SamplingBudget {
@@ -312,6 +322,7 @@ struct TohpeSearch {
     // target_min_red must be > 0: a zero reduction is not a usable action.
     Int            target_min_red = 1;
     Int            target_max_red = std::numeric_limits<Int>::max();
+    bool           randomize_ties = false;
 };
 
 struct ToddSearch {

@@ -83,7 +83,7 @@ KNOB_INDEX: Dict[str, int] = {name: i for i, name in enumerate(KNOB_NAMES)}
 # One-line meaning per knob, surfaced by describe_knobs() so the prompt an LLM
 # sees is generated from this file rather than maintained separately.
 KNOB_DOC: Dict[str, str] = {
-    "red": "raw T-count reduction this action achieves (the primary objective signal)",
+    "red": "T-count reduction, zero during neutral escape scoring",
     "dim": "raw dimension of the solution basis at this bucket",
     "ndim": "basis dimension normalized: dim / dn",
     "bucket": "raw size of the collision bucket the candidate came from",
@@ -95,13 +95,13 @@ KNOB_DOC: Dict[str, str] = {
     "max_red": "theoretical reduction ceiling for this bucket; always 2 * bucket",
     "tohpe": "TOHPE dimension of the resulting state (finalization only)",
     "ntohpe": "TOHPE dimension normalized: tohpe / dn (finalization only)",
-    "rank_red": "number of generated positive candidates with strictly greater reduction (finalization only)",
+    "rank_red": "number of candidates in the same scoring population with strictly greater reduction (finalization only)",
     "nrank_red": "rank_red / max(1, population_size), using the same generated population (finalization only)",
-    "rank_dim": "number of generated positive candidates with strictly greater basis dimension (finalization only)",
+    "rank_dim": "number of candidates in the same scoring population with strictly greater basis dimension (finalization only)",
     "nrank_dim": "rank_dim / max(1, population_size), using the same generated population (finalization only)",
-    "rank_score": "number of generated positive candidates with strictly greater exploration score (finalization only)",
+    "rank_score": "number of candidates in the same scoring population with strictly greater exploration score (finalization only)",
     "nrank_score": "rank_score / max(1, population_size), using the same generated population (finalization only)",
-    "population_size": "number of generated positive candidates before pool truncation and state deduplication (finalization only)",
+    "population_size": "size of the positive or neutral scoring population before deduplication (finalization only)",
     "pool_size": "number of candidates in the finalized pool (finalization only)",
     "pool_tohpe": "how many pool candidates came from the standalone TOHPE source",
     "pool_todd": "how many pool candidates came from the full TODD source",

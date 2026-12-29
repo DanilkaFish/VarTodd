@@ -17,6 +17,8 @@ namespace todd {
 bool candidate_tie_preferred(const Candidate& a, const Candidate& b) noexcept {
     if (a.source != b.source)
         return a.source < b.source;
+    if (a.tie_key != b.tie_key)
+        return a.tie_key < b.tie_key;
     if (a.k != b.k)
         return a.k < b.k;
     if (a.l != b.l)
@@ -147,6 +149,7 @@ struct NormalizedTohpeSearch {
     NormalizedSourcePool     pool{};
     Int                      z_choices = 1;
     TohpeRedTarget           red_target{};
+    bool                     randomize_ties = false;
 };
 
 struct NormalizedToddSearch {
@@ -229,13 +232,14 @@ NormalizedPolicyConfig normalize_policy_config(PolicyConfig config) {
         .exploration_params = std::move(config.scores.exploration_params),
         .final_params       = std::move(config.scores.final_params),
         .selection = std::move(config.selection),
-        .pool      = config.pool,
+        .pool      = std::move(config.pool),
         .tohpe =
             {
                 .sampling  = normalize_sampling_budget(config.tohpe.sampling),
                 .pool      = normalize_source_pool(config.tohpe.pool),
                 .z_choices = std::max(config.tohpe.z_choices, static_cast<Int>(1)),
                 .red_target = normalize_red_target(config.tohpe.target_min_red, config.tohpe.target_max_red),
+                .randomize_ties = config.tohpe.randomize_ties,
             },
         .todd =
             {
@@ -245,6 +249,8 @@ NormalizedPolicyConfig normalize_policy_config(PolicyConfig config) {
                 .buckets            = normalize_bucket_search(config.todd.buckets),
             },
     };
+    if (out.pool.neutral_trials < 0) throw std::invalid_argument("neutral_trials must be nonnegative");
+    if (out.pool.neutral_pool < -1) throw std::invalid_argument("neutral_pool must be -1 or nonnegative");
     if (!config.todd.enabled())
         out.todd.pool = {};
     out.selection.count = std::max(out.selection.count, static_cast<Int>(1));
@@ -356,12 +362,40 @@ struct CandidatePools {
           todd_pool(config.todd.pool.keep) {}
 };
 
+// Reservoir sampling bounds storage independently of the bucket scan. Keep
+// witnesses only, so productive searches never materialize a neutral state.
+struct NeutralReservoir {
+    PyRNG rng;
+    index_t limit;
+    index_t seen = 0;
+    std::vector<Candidate> moves;
+
+    void offer(RowCView y, RowCView z, Int dim, index_t bucket_size, Int source,
+               Int k, Int l, std::uint32_t id, const char* src) {
+        const auto i = seen < limit ? seen : rng.rand_int(0, seen);
+        ++seen;
+        if (i >= limit) return;
+        Candidate move(0, 0, k, l, Row(y), Row(z), dim,
+                       detail::checked_int_from_index(bucket_size, "neutral bucket"), id, source);
+        move.src = src;
+        if (i == moves.size()) moves.push_back(std::move(move));
+        else moves[i] = std::move(move);
+    }
+};
+
 struct GenerationOutput {
     CandidatePools pools;
     SeenValues     svs;
     Stats          stats;
 
-    explicit GenerationOutput(const NormalizedPolicyConfig& config) : pools(config) {}
+    std::optional<NeutralReservoir> neutral;
+
+    GenerationOutput(const NormalizedPolicyConfig& config, index_t seed) : pools(config) {
+        const auto& pool = config.pool;
+        const auto limit = pool.neutral_pool < 0 ? pool.neutral_trials : pool.neutral_pool;
+        if (pool.neutral_trials && limit)
+            neutral.emplace(NeutralReservoir{PyRNG(splitmix64_step(seed)), index_t(limit), 0, {}});
+    }
 };
 
 FinalizedActions limit_unique_actions(FinalizedActions all, std::size_t final_size, std::size_t tohpe_reserve,
@@ -552,8 +586,31 @@ void generate_tohpe_candidates(PolicyIterationContext& ctx, const NormalizedPoli
         // size of reduction do we want from this y") for the cost of a
         // comparison. The exploration score still decides what enters the
         // pool, below.
-        ctx.get_tohpe_gen().best_z_n_details_into(vec, config.tohpe.z_choices, scratch_best_z,
-                                                  config.tohpe.red_target);
+        auto target = config.tohpe.red_target;
+        if (config.tohpe.randomize_ties)
+            target.tie_seed = splitmix64_step(ctx.base_seed + out.stats.evaluated) | 1ULL;
+        ctx.get_tohpe_gen().best_z_n_details_into(vec, config.tohpe.z_choices, scratch_best_z, target);
+        if (out.neutral && !out.stats.accepted && scratch_best_z.empty() && !vec.none()) {
+            // TOHPE y is valid for arbitrary z. Odd parity requires a selected
+            // singleton to offset the appended row. Verify the exact delta.
+            auto& reservoir = *out.neutral;
+            const auto& p = ctx.data->P();
+            const bool odd = vec.count() & 1;
+            for (index_t trial = 0; trial < reservoir.limit; ++trial) {
+                Row z = reservoir.rng.sample_bitvector(p.cols());
+                if (odd) {
+                    auto i = vec.cview().find_first();
+                    for (auto k = reservoir.rng.rand_int(0, vec.count() - 1); k; --k)
+                        i = vec.cview().find_next(i);
+                    assign(z, p[i]);
+                }
+                if (z.none()) continue;
+                auto ns = ctx.get_tohpe_gen().make(z);
+                if (ns.rank_divergence(vec) == 0)
+                    reservoir.offer(vec, z, dim_int, ns.bucket_size(), CandidateSourceTohpe, k_single_sentinel<Int>(),
+                                    k_single_sentinel<Int>(), Candidate::no_bucket_id, src);
+            }
+        }
         for (std::size_t zi = 0; zi < scratch_best_z.size(); ++zi) {
             auto&      info = scratch_best_z[zi];
             const auto red  = info.reduction;
@@ -564,6 +621,8 @@ void generate_tohpe_candidates(PolicyIterationContext& ctx, const NormalizedPoli
                                 std::move(info.z), dim_int,
                                 detail::checked_int_from_index(info.bucket_size, "Candidate bucket size overflow"),
                                 info.bucket_id, CandidateSourceTohpe);
+            if (target.tie_seed)
+                candidate.tie_key = target.tie_key(RowHash{}(candidate.z));
             candidate.src = src;
             out.stats.nonzero++;
             out.stats.accepted++;
@@ -645,6 +704,10 @@ void generate_bucket_candidates(PolicyIterationContext& ctx, const NormalizedPol
             auto       vec = ns.linear_combination(coefs);
             const auto red = ns.rank_divergence(vec);
             if (red <= 0) {
+                if (!red && out.neutral && !stats.accepted)
+                    out.neutral->offer(vec, key, basis_dim, bucket_size, CandidateSourceTodd,
+                                       detail::checked_int_from_index(k, "neutral k"), cand_l,
+                                       bucket_id, src);
                 stats.rejected++;
                 return;
             }
@@ -665,6 +728,63 @@ void generate_bucket_candidates(PolicyIterationContext& ctx, const NormalizedPol
             update_mean_value(stats.mean_reduction, red, stats.nonzero);
         });
         pool.merge_bucket(bucket_pool, ns);
+    }
+}
+
+static void score_finalists(FinalizedActions& finalized, const NormalizedPolicyConfig& config,
+                            const SeenValues& svs, Stats& stats) {
+    // Ranks and their denominator refer to the same complete generated
+    // population, irrespective of source quotas, final_size or deduplication.
+    KnobFrame final_frame = config.frame;
+    final_frame.population_size = static_cast<float>(svs.pool_scores_sorted.size());
+    auto score_fn = config.fscore();
+    score_fn.frame = &final_frame;
+    const bool need_tohpe_dim = score_fn.needs_tohpe_dim();
+    for (auto& [cand, state] : finalized) {
+        if (need_tohpe_dim) {
+            cand.tohpe_dim = detail::checked_int_from_index(get_tohpe_basis(state).rows(), "Candidate TOHPE dimension overflow");
+        }
+        cand.num_better_dim        = svs.better_dim(cand.basis_dim);
+        cand.num_better_red        = svs.better_red(cand.reduction);
+        cand.num_better_pool_score = svs.better_score(cand.pool_score);
+    }
+
+    const Int pool_size = detail::checked_int_from_index(finalized.size(), "Candidate pool size overflow");
+    Int       pool_tohpe_size       = 0;
+    Int       pool_todd_size        = 0;
+    for (const auto& action : finalized) {
+        if (action.candidate.source == CandidateSourceTohpe)
+            ++pool_tohpe_size;
+        else if (action.candidate.source == CandidateSourceTodd)
+            ++pool_todd_size;
+    }
+
+    auto score_member = [&](Candidate& cand) {
+        cand.pool_size              = pool_size;
+        cand.pool_tohpe_size        = pool_tohpe_size;
+        cand.pool_todd_size         = pool_todd_size;
+
+        score_fn(cand);
+        if (!std::isfinite(cand.final_score)) {
+            // A non-finite score sorts unpredictably, so it would silently
+            // corrupt the ordering rather than fail. Count it, and neutralize
+            // it so selection stays deterministic.
+            ++stats.nonfinite_score_count;
+            cand.final_score = -std::numeric_limits<float>::max();
+        }
+        return static_cast<double>(cand.final_score);
+    };
+
+    index_t n = 0;
+    for (auto& action : finalized) {
+        Candidate& cand = action.candidate;
+        cand.final_score = score_member(cand);
+        ++n;
+        const float tohpe = static_cast<float>(cand.tohpe_dim);
+        stats.max_final_tohpe_dim = std::max(stats.max_final_tohpe_dim, tohpe);
+        stats.max_final_score     = std::max(stats.max_final_score, cand.final_score);
+        update_mean_value(stats.mean_final_tohpe_dim, tohpe, n);
+        update_mean_value(stats.mean_final_score, cand.final_score, n);
     }
 }
 
@@ -705,60 +825,7 @@ FinalizedActions merge_and_finalize_candidates(PolicyIterationContext& ctx, cons
     auto finalized = limit_unique_actions(std::move(unique), config.pool.final_size, config.tohpe.pool.reserve,
                                           config.todd.pool.reserve);
 
-    // Ranks and their denominator refer to the same complete generated
-    // population, irrespective of source quotas, final_size or deduplication.
-    KnobFrame final_frame = config.frame;
-    final_frame.population_size = static_cast<float>(out.svs.pool_scores_sorted.size());
-    auto score_fn = config.fscore();
-    score_fn.frame = &final_frame;
-    const bool need_tohpe_dim = score_fn.needs_tohpe_dim();
-    for (auto& [cand, state] : finalized) {
-        if (need_tohpe_dim) {
-            cand.tohpe_dim = detail::checked_int_from_index(get_tohpe_basis(state).rows(),
-                                                            "Candidate TOHPE dimension overflow");
-        }
-        cand.num_better_dim        = out.svs.better_dim(cand.basis_dim);
-        cand.num_better_red        = out.svs.better_red(cand.reduction);
-        cand.num_better_pool_score = out.svs.better_score(cand.pool_score);
-    }
-
-    const Int pool_size = detail::checked_int_from_index(finalized.size(), "Candidate pool size overflow");
-    Int       pool_tohpe_size       = 0;
-    Int       pool_todd_size        = 0;
-    for (const auto& action : finalized) {
-        if (action.candidate.source == CandidateSourceTohpe)
-            ++pool_tohpe_size;
-        else if (action.candidate.source == CandidateSourceTodd)
-            ++pool_todd_size;
-    }
-
-    auto score_member = [&](Candidate& cand) {
-        cand.pool_size              = pool_size;
-        cand.pool_tohpe_size        = pool_tohpe_size;
-        cand.pool_todd_size         = pool_todd_size;
-
-        score_fn(cand);
-        if (!std::isfinite(cand.final_score)) {
-            // A non-finite score sorts unpredictably, so it would silently
-            // corrupt the ordering rather than fail. Count it, and neutralize
-            // it so selection stays deterministic.
-            ++out.stats.nonfinite_score_count;
-            cand.final_score = -std::numeric_limits<float>::max();
-        }
-        return static_cast<double>(cand.final_score);
-    };
-
-    index_t n = 0;
-    for (auto& action : finalized) {
-        Candidate& cand = action.candidate;
-        cand.final_score = score_member(cand);
-        ++n;
-        const float tohpe = static_cast<float>(cand.tohpe_dim);
-        out.stats.max_final_tohpe_dim = std::max(out.stats.max_final_tohpe_dim, tohpe);
-        out.stats.max_final_score     = std::max(out.stats.max_final_score, cand.final_score);
-        update_mean_value(out.stats.mean_final_tohpe_dim, tohpe, n);
-        update_mean_value(out.stats.mean_final_score, cand.final_score, n);
-    }
+    score_finalists(finalized, config, out.svs, out.stats);
     return finalized;
 }
 
@@ -771,26 +838,163 @@ Result select_and_apply_candidates(PolicyIterationContext& ctx, const Normalized
     return build_result(finalized, is_best, config.selection.count, config.selection.temperature, pick_rng, svs,
                         stats, ctx.base_seed);
 }
+// One ordinary expansion. Only the outer walk controls neutral depth.
+static FinalizedActions expand(PolicyIterationContext& ctx, const NormalizedPolicyConfig& config,
+                               GenerationOutput& generated) {
+    generate_tohpe_candidates(ctx, config, generated);
+    generate_bucket_candidates(ctx, config, generated);
+    generated.svs.finalize();
+    return merge_and_finalize_candidates(ctx, config, generated);
+}
+
+// Include the cost of failed probes in the same counters that GigaEvo
+// records for a direct expansion. Each mean uses its own population.
+static void merge_probe_stats(Stats& total, const Stats& part, index_t previous_final, index_t added_final) {
+    auto merge_mean = [](float& mean, float value, index_t n, index_t m) {
+        if (m) mean += (double(value) - mean) * double(m) / (double(n) + m);
+    };
+    merge_mean(total.mean_mr, part.mean_mr, total.total, part.total);
+    merge_mean(total.mean_basis, part.mean_basis, total.total, part.total);
+    merge_mean(total.mean_score, part.mean_score, total.nonzero, part.nonzero);
+    merge_mean(total.mean_reduction, part.mean_reduction, total.nonzero, part.nonzero);
+    merge_mean(total.mean_final_score, part.mean_final_score, previous_final, added_final);
+    merge_mean(total.mean_final_tohpe_dim, part.mean_final_tohpe_dim, previous_final, added_final);
+    total.total += part.total;
+    total.z_researched += part.z_researched;
+    total.evaluated += part.evaluated;
+    total.nonzero += part.nonzero;
+    total.accepted += part.accepted;
+    total.accepted_tohpe += part.accepted_tohpe;
+    total.accepted_todd += part.accepted_todd;
+    total.rejected += part.rejected;
+    total.nonfinite_score_count += part.nonfinite_score_count;
+    total.max_basis = std::max(total.max_basis, part.max_basis);
+    total.max_bucket = std::max(total.max_bucket, part.max_bucket);
+    total.max_reduction = std::max(total.max_reduction, part.max_reduction);
+    total.max_pool_score = std::max(total.max_pool_score, part.max_pool_score);
+    total.max_final_score = std::max(total.max_final_score, part.max_final_score);
+    total.max_final_tohpe_dim = std::max(total.max_final_tohpe_dim, part.max_final_tohpe_dim);
+}
+
+// Rank neutral proposals separately so zero reductions never affect a
+// productive search.
+static std::optional<FinalizedAction> best_neutral(PolicyIterationContext& parent,
+                                                    const NormalizedPolicyConfig& config,
+                                                    GenerationOutput& generated, const Matrix& original,
+                                                    Result& result) {
+    auto& stats = result.stats;
+    FinalizedActions proposals;
+    SeenValues seen;
+    auto offer = [&](Candidate&& move, Matrix state) {
+        if (state.rows() != original.rows()) return;
+        // Compare canonical matrices, not witnesses. Different (y,z) pairs can
+        // undo an earlier move or reach the same state in a different row order.
+        const auto& path = result.neutral_states;
+        if (state == original || std::find(path.rbegin(), path.rend(), state) != path.rend()) {
+            ++result.neutral_revisits;
+            return;
+        }
+        config.escore()(move);
+        if (!std::isfinite(move.pool_score)) {
+            ++stats.nonfinite_score_count;
+            move.pool_score = std::numeric_limits<float>::lowest();
+        }
+        seen.observe(0, move.basis_dim, move.pool_score);
+        for (auto& prev : proposals) {
+            if (prev.state == state) {
+                if (pool_preferred(move, prev.candidate)) prev.candidate = std::move(move);
+                return;
+            }
+        }
+        proposals.push_back({std::move(move), std::move(state)});
+    };
+    if (generated.neutral) {
+        for (auto& move : generated.neutral->moves) {
+            auto ns = parent.get_tohpe_gen().make(move.z);
+            auto state = canonical_parity_matrix(ns.apply(move.vec));
+            offer(std::move(move), std::move(state));
+        }
+    }
+    seen.finalize();
+    Stats scoring;
+    score_finalists(proposals, config, seen, scoring);
+    stats.nonfinite_score_count += scoring.nonfinite_score_count;
+    // Equal neutral scores should not systematically exclude one source.
+    PyRNG tie_rng(splitmix64_step(parent.base_seed + 1));
+    for (auto& proposal : proposals) proposal.candidate.tie_key = tie_rng.rand_u64();
+    if (proposals.empty()) return std::nullopt;
+    auto best = std::ranges::min_element(proposals, [](const auto& a, const auto& b) {
+        const auto& x = a.candidate;
+        const auto& y = b.candidate;
+        if (x.final_score != y.final_score) return x.final_score > y.final_score;
+        if (x.pool_score != y.pool_score) return x.pool_score > y.pool_score;
+        return x.tie_key < y.tie_key;
+    });
+    return std::move(*best);
+}
+
+static void walk_plateau(PolicyIterationContext& parent, NormalizedPolicyConfig& config,
+                         GenerationOutput& generated, index_t seed, index_t add_seed, Result& result) {
+    const auto original = canonical_parity_matrix(parent.data->P());
+    const auto depth = static_cast<index_t>(config.pool.neutral_trials);
+    const bool full = config.todd.pool.keep > 0;
+    const int mode = parent.data->lazy_mode();
+    auto next = best_neutral(parent, config, generated, original, result);
+    while (next) {
+        result.neutral_actions.push_back(export_candidate(next->candidate));
+        result.neutral_states.push_back(std::move(next->state));
+        ++result.neutral_trials;
+        const auto& state = result.neutral_states.back();
+        auto data = full && !mode ? MatrixWithData::for_full_todd(state)
+                                  : std::make_shared<MatrixWithData>(state, full, mode);
+        if (full) (void)data->index();
+        auto ctx = make_policy_context(data, config, seed, add_seed);
+        // The last permitted neutral step still gets its positive search.
+        if (result.neutral_trials == depth) config.pool.neutral_trials = 0;
+        GenerationOutput step(config, ctx.base_seed);
+        auto actions = expand(ctx, config, step);
+        result.neutral_z_researched += step.stats.z_researched;
+        // Earlier steps necessarily had no positive finalists.
+        merge_probe_stats(result.stats, step.stats, 0, actions.size());
+        if (!actions.empty()) {
+            std::ranges::sort(actions, [](const auto& a, const auto& b) {
+                if (a.state.rows() != b.state.rows()) return a.state.rows() < b.state.rows();
+                const auto& x = a.candidate;
+                const auto& y = b.candidate;
+                return scored_candidate_preferred(x, x.final_score, y, y.final_score);
+            });
+            for (auto& action : actions) {
+                if (action.state.rows() >= original.rows()) continue;
+                result.states.push_back(std::move(action.state));
+                result.chosen.push_back(export_candidate(action.candidate));
+                if (result.states.size() == std::size_t(config.selection.count)) break;
+            }
+            if (!result.states.empty()) return;
+            break;
+        }
+        if (!step.neutral || step.neutral->moves.empty()) break;
+        next = best_neutral(ctx, config, step, original, result);
+    }
+    // An unsuccessful walk contributes effort counters but no path.
+    result.neutral_states.clear();
+    result.neutral_actions.clear();
+}
+
 auto policy_iteration_impl(const std::shared_ptr<MatrixWithData>& data, PolicyConfig config, index_t seed,
                            index_t add_seed) -> Result {
     if (!data)
         throw std::runtime_error("data is null");
 
-    auto config_norm = normalize_policy_config(std::move(config));
-    // Mixed searches always need the index. Build it before TOHPE so a
-    // repeated call on a lazy matrix uses the same Z tie order as the first.
-    if (config_norm.todd.pool.keep > 0)
-        (void)data->index();
-    auto ctx         = make_policy_context(data, config_norm, seed, add_seed);
-    auto generated   = GenerationOutput(config_norm);
-
-    generate_tohpe_candidates(ctx, config_norm, generated);
-    generate_bucket_candidates(ctx, config_norm, generated);
-    generated.svs.finalize();
-
-    auto finalized = merge_and_finalize_candidates(ctx, config_norm, generated);
-    auto result     = select_and_apply_candidates(ctx, config_norm, finalized, generated.svs, generated.stats);
+    auto normalized = normalize_policy_config(std::move(config));
+    // Mixed searches always need the index before TOHPE for repeatable ties.
+    if (normalized.todd.pool.keep > 0) (void)data->index();
+    auto ctx = make_policy_context(data, normalized, seed, add_seed);
+    GenerationOutput generated(normalized, ctx.base_seed);
+    auto finalized = expand(ctx, normalized, generated);
+    auto result = select_and_apply_candidates(ctx, normalized, finalized, generated.svs, generated.stats);
     ctx.full_gen.reset();
+    if (result.states.empty() && generated.neutral && !generated.neutral->moves.empty())
+        walk_plateau(ctx, normalized, generated, seed, add_seed, result);
     return result;
 }
 

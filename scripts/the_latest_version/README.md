@@ -20,3 +20,37 @@ Add this directory to `PYTHONPATH` when importing the examples.
 When checking parity, use the same matrix, rank target, parameters, depth and
 seeds in both runners. Compare the per-seed ranks, winning seed and winning
 matrix. Equal ranks alone can hide different search trajectories.
+
+## Optional diversification and plateau escape
+
+Existing programs keep deterministic TOHPE ties and zero escape trials.
+Pass `randomize_ties=True` to an existing `TohpeSearch` to break equal
+reduction ties using the matrix and run seed. The target band and score
+priorities still apply.
+
+For local escape only, call `self.set_neutral_escape(trials=4, pool=8)`
+after `set_action_pool`. This preserves the current final-size schedule.
+For rank-dependent budgets, use a scheduled
+`ActionPool(final_size=42, neutral_trials=4, neutral_pool=8)`.
+The local reservoir defaults to the trial count. Zero trials disable escape.
+
+Only an empty positive search triggers escape. With `trials=4, pool=16`,
+each stalled matrix supplies up to 16 sampled neutral moves. The engine
+rejects every matrix already visited in this walk, including the starting
+matrix, and deduplicates the remaining proposals. It scores them separately
+with `red=0` and follows one move by final score, then exploration score,
+then a seeded tie break.
+
+After each move it searches the new matrix under the same generation limits.
+It stops at the first improvement, when no fresh neutral move remains, or
+after searching the fourth neutral successor. Only strict improvements
+return, lowest row count first, with the usual beam width cap. The next
+plateau starts with a fresh budget.
+
+`Result.neutral_states` and `neutral_actions` contain the successful walk
+in order, shared by all returned successors. They are empty for direct moves
+and failed walks. `chosen` describes the final positive actions.
+`neutral_trials` counts actual neutral steps even on failure and
+`neutral_revisits` counts rejected proposals returning to a visited matrix.
+`stats.z_researched` includes `neutral_z_researched`. The runner records
+the successful walk and reduction as one `neutral_escape` edge.

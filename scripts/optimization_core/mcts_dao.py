@@ -231,6 +231,9 @@ class Path:
             ("beamwidth", beamwidth),
             ("selection_mode", selection.mode),
             ("selection_temperature", _as_float(selection.temperature)),
+            ("neutral_trials", _as_int(action_pool.neutral_trials)),
+            ("neutral_pool", _as_int(action_pool.neutral_pool)),
+            ("randomize_ties", int(tohpe.randomize_ties)),
             ("action_pool_final_size", _as_int(action_pool.final_size)),
             ("tohpe_sampling", fmt_sampling(tohpe.sampling)),
             ("todd_sampling", fmt_sampling(todd.sampling)),
@@ -309,6 +312,11 @@ class Path:
             f"todd:{todd_min_z}..{todd_max_z}/{todd_limit_z} "
             f"diversity=todd_actions_per_bucket:{todd_actions_per_bucket}"
         )
+        if int(values.get("neutral_trials", 0)):
+            line += (f" neutral_trials:{values['neutral_trials']}"
+                     f" neutral_pool:{values.get('neutral_pool', '-1')}")
+        if int(values.get("randomize_ties", 0)):
+            line += " randomize_ties:True"
         if float(values.get("todd_z_temperature", 0)) or float(values.get("todd_z_random_fraction", 0)):
             line += (f" z_temperature:{values.get('todd_z_temperature', '0')}"
                      f" random_fraction:{values.get('todd_z_random_fraction', '0')}")
@@ -869,6 +877,7 @@ def _as_tohpe_search(x: Any) -> TohpeSearch:
             pool=_as_source_pool(x.get("pool", SourcePool(keep=2, reserve=0))),
             z_choices=_as_int(x.get("z_choices", 8)),
             target_min_red=_as_int(x.get("target_min_red", 1)),
+            randomize_ties=bool(x.get("randomize_ties", False)),
             target_max_red=_as_int(x.get("target_max_red", 2**31 - 1)),
         )
     raise TypeError(f"expected TohpeSearch or mapping, got {type(x).__name__}")
@@ -917,7 +926,11 @@ def _as_action_pool(x: Any) -> ActionPool:
     if isinstance(x, ActionPool):
         return x
     if isinstance(x, Mapping):
-        return ActionPool(final_size=_as_int(x.get("final_size", 16)))
+        return ActionPool(
+            final_size=_as_int(x.get("final_size", 16)),
+            neutral_trials=_as_int(x.get("neutral_trials", 0)),
+            neutral_pool=_as_int(x.get("neutral_pool", -1)),
+        )
     raise TypeError(f"expected ActionPool or mapping, got {type(x).__name__}")
 
 

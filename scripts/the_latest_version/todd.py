@@ -92,8 +92,9 @@ class Todd:
                 if len(states) == len(chosen) + 1:
                     states = states[1:]
 
+                source = "neutral_escape" if getattr(out, "neutral_trials", 0) else "rollout"
                 for cand, state in zip(chosen, states):
-                    info = ActionInfo.from_candidate(cand, global_info=out.stats, source="rollout")
+                    info = ActionInfo.from_candidate(cand, global_info=out.stats, source=source)
                     child = node.add_child(
                         state=state,
                         incoming=info,

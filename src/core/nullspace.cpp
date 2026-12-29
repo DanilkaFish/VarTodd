@@ -683,7 +683,7 @@ void TohpeGenerator::best_z_n_details_into(RowCView y, index_t num_samples,
             const auto da = target.distance(a.reduction), db = target.distance(b.reduction);
             if (da != db) return da < db;
             if (a.reduction != b.reduction) return a.reduction > b.reduction;
-            return a.bucket_id < b.bucket_id;
+            return target.tie_key(a.bucket_id) < target.tie_key(b.bucket_id);
         };
         const auto count = std::min<std::size_t>(num_samples, scratch_out.size());
         if (count < scratch_out.size()) {
@@ -781,14 +781,14 @@ void TohpeGenerator::lazy_best_z_(RowCView y, index_t n, std::vector<TohpeZInfo>
         std::vector<Pair> best;
         auto better = [&](const Pair& a, const Pair& b) {
             auto da = target.distance(a.second), db = target.distance(b.second);
-            return da != db ? da < db : a.second != b.second ? a.second > b.second : a.first < b.first;
+            return da != db ? da < db : a.second != b.second ? a.second > b.second : target.key_less(a.first, b.first);
         };
         for (const auto& [key, count] : counts) {
             if (count == 0) continue;
             if (best.size() >= n) {
                 auto da = target.distance(count), db = target.distance(best.front().second);
                 if (da > db || (da == db && (count < best.front().second ||
-                    (count == best.front().second && !(key < best.front().first))))) continue;
+                    (count == best.front().second && !target.key_less(key, best.front().first))))) continue;
             }
             Pair item{key, count};
             if (best.size() < n) { best.push_back(std::move(item)); std::push_heap(best.begin(), best.end(), better); }
@@ -881,6 +881,7 @@ void TohpeGenerator::fingerprint_best_(RowCView y, index_t n, std::vector<TohpeZ
         auto dx=target.distance(x.count),dv=target.distance(v.count);
         if(dx!=dv)return dx<dv;
         if(x.count!=v.count)return x.count>v.count;
+        if(target.tie_seed)return target.tie_key(a)<target.tie_key(b);
         for(index_t k=0;k<blocks;++k){auto wx=word(x.a,x.b,k),wv=word(v.a,v.b,k);if(wx!=wv)return wx<wv;}
         return false;
     };

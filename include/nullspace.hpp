@@ -46,6 +46,24 @@ struct TohpeRedTarget {
     index_t min = 1;
     index_t max = std::numeric_limits<index_t>::max();
 
+    // A fixed permutation per sampled y keeps comparisons transitive and
+    // leaves the coefficient sampler's random stream untouched.
+    std::uint64_t tie_seed = 0;
+    std::uint64_t tie_key(std::uint64_t id) const noexcept {
+        if (!tie_seed) return id;
+        auto x = id + tie_seed;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    }
+    bool key_less(const Row& a, const Row& b) const noexcept {
+        if (tie_seed) {
+            const auto x = tie_key(RowHash{}(a)), y = tie_key(RowHash{}(b));
+            if (x != y) return x < y;
+        }
+        return a < b;
+    }
+
     // 0 inside the band, otherwise the distance to the nearer edge. Sorting
     // ascending on this puts in-band candidates first, then the nearest
     // out-of-band ones.
@@ -159,7 +177,7 @@ class PackedCountStorage {
             const index_t dist_b  = target.distance(count_b);
             if (dist_a != dist_b)
                 return dist_a < dist_b;
-            return count_a != count_b ? count_a > count_b : a < b;
+            return count_a != count_b ? count_a > count_b : target.tie_key(a) < target.tie_key(b);
         };
         if (first + n < last) {
             std::ranges::nth_element(first, first + n, last, better);
@@ -313,7 +331,7 @@ class CompactCountStorage {
             const index_t dist_b  = target.distance(static_cast<index_t>(count_b));
             if (dist_a != dist_b)
                 return dist_a < dist_b;
-            return count_a != count_b ? count_a > count_b : pos_to_id_[a] < pos_to_id_[b];
+            return count_a != count_b ? count_a > count_b : target.tie_key(pos_to_id_[a]) < target.tie_key(pos_to_id_[b]);
         };
         if (first + n < last) {
             std::ranges::nth_element(first, first + n, last, better);
@@ -556,6 +574,9 @@ class NullSpace {
     const Matrix& basis() const noexcept { return w_->get_Y(); }
     const Matrix& P() const noexcept { return M_->P(); }
     const auto    vector() const noexcept { return w_->vector(); }
+    index_t bucket_size() const noexcept {
+        return w_->get_pairs().size() + (w_->get_special() != k_single_sentinel<index_t>());
+    }
 
     NullSpace(NullSpace&&) noexcept = default;
     NullSpace& operator=(NullSpace&&) noexcept = default;

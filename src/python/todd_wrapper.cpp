@@ -658,6 +658,11 @@ py::class_<Stats>(m, "Stats")
         .def(py::init<>())
         .def_readwrite("chosen", &Result::chosen)
         .def_readwrite("states", &Result::states)
+        .def_readonly("neutral_actions", &Result::neutral_actions)
+        .def_readonly("neutral_states", &Result::neutral_states)
+        .def_readonly("neutral_trials", &Result::neutral_trials)
+        .def_readonly("neutral_revisits", &Result::neutral_revisits)
+        .def_readonly("neutral_z_researched", &Result::neutral_z_researched)
         .def_readwrite("stats", &Result::stats)
         .def_readwrite("seed", &Result::seed)
         .def("__repr__", [](const Result& r) {
@@ -888,17 +893,34 @@ py::class_<Stats>(m, "Stats")
             }));
 
     py::class_<ActionPool>(m, "ActionPool")
-        .def(py::init([](Int final_size) { return ActionPool{final_size}; }), py::arg("final_size") = 16)
+        .def(py::init([](Int final_size, Int neutral_trials, Int neutral_pool) {
+            if (neutral_trials < 0) throw py::value_error("neutral_trials must be nonnegative");
+            if (neutral_pool < -1) throw py::value_error("neutral_pool must be -1 or nonnegative");
+            return ActionPool{final_size, neutral_trials, neutral_pool};
+        }), py::arg("final_size") = 16, py::arg("neutral_trials") = 0,
+            py::arg("neutral_pool") = -1)
+        .def_readwrite("neutral_pool", &ActionPool::neutral_pool)
+        .def_readwrite("neutral_trials", &ActionPool::neutral_trials)
         .def_readwrite("final_size", &ActionPool::final_size)
         .def("__repr__", [](const ActionPool& p) {
-            return "ActionPool(final_size=" + int_repr(p.final_size) + ")";
+            return "ActionPool(final_size=" + int_repr(p.final_size) + ", neutral_trials=" + int_repr(p.neutral_trials) +
+                   ", neutral_pool=" + int_repr(p.neutral_pool) + ")";
         })
         .def(py::pickle(
-            [](const ActionPool& p) { return py::make_tuple(p.final_size); },
+            [](const ActionPool& p) -> py::tuple {
+                if (!p.neutral_trials && p.neutral_pool == -1)
+                    return py::make_tuple(p.final_size);
+                return py::make_tuple(p.final_size, p.neutral_trials, p.neutral_pool);
+            },
             [](py::tuple t) {
-                if (t.size() != 1)
+                if (t.size() == 3)
+                    return ActionPool{t[0].cast<Int>(), t[1].cast<Int>(), t[2].cast<Int>()};
+                // The short-lived four-field format can be read if the removed option was unused.
+                if (t.size() == 4 && py::len(t[3]) == 0)
+                    return ActionPool{t[0].cast<Int>(), t[1].cast<Int>(), t[2].cast<Int>()};
+                if (t.size() != 1 && t.size() != 2)
                     throw std::runtime_error("Invalid state for ActionPool");
-                return ActionPool{t[0].cast<Int>()};
+                return ActionPool{t[0].cast<Int>(), t.size() == 2 ? t[1].cast<Int>() : 0};
             }));
 
     py::class_<SamplingBudget>(m, "SamplingBudget")
@@ -971,7 +993,7 @@ py::class_<Stats>(m, "Stats")
 
     py::class_<TohpeSearch>(m, "TohpeSearch")
         .def(py::init([](SamplingBudget sampling, SourcePool pool, Int z_choices, Int target_min_red,
-                         Int target_max_red) {
+                         Int target_max_red, bool randomize_ties) {
                  if (target_min_red <= 0)
                      throw py::value_error(
                          "TohpeSearch.target_min_red must be > 0: a zero reduction is not a usable "
@@ -980,11 +1002,12 @@ py::class_<Stats>(m, "Stats")
                      throw py::value_error(
                          "TohpeSearch.target_max_red must be >= target_min_red; got [" +
                          int_repr(target_min_red) + ", " + int_repr(target_max_red) + "]");
-                 return TohpeSearch{std::move(sampling), pool, z_choices, target_min_red, target_max_red};
+                 return TohpeSearch{std::move(sampling), pool, z_choices, target_min_red, target_max_red, randomize_ties};
              }),
              py::arg("sampling") = SamplingBudget(), py::arg("pool") = SourcePool{2, 0},
              py::arg("z_choices") = 8, py::arg("target_min_red") = 1,
-             py::arg("target_max_red") = std::numeric_limits<Int>::max())
+             py::arg("target_max_red") = std::numeric_limits<Int>::max(), py::arg("randomize_ties") = false)
+        .def_readwrite("randomize_ties", &TohpeSearch::randomize_ties)
         .def_readwrite("sampling", &TohpeSearch::sampling)
         .def_readwrite("pool", &TohpeSearch::pool)
         .def_readwrite("z_choices", &TohpeSearch::z_choices)
@@ -998,19 +1021,22 @@ py::class_<Stats>(m, "Stats")
                          : int_repr(s.target_min_red) + ".." + int_repr(s.target_max_red);
                  return "TohpeSearch(sampling=" + sampling_budget_repr(s.sampling) + ", pool=" +
                         source_pool_repr(s.pool) + ", z_choices=" + int_repr(s.z_choices) +
-                        ", target_red=" + band + ")";
+                        ", target_red=" + band + ", randomize_ties=" + (s.randomize_ties ? "True)" : "False)");
              })
         .def(py::pickle(
-            [](const TohpeSearch& s) {
-                return py::make_tuple(s.sampling, s.pool, s.z_choices, s.target_min_red, s.target_max_red);
+            [](const TohpeSearch& s) -> py::tuple {
+                if (!s.randomize_ties)
+                    return py::make_tuple(s.sampling, s.pool, s.z_choices, s.target_min_red, s.target_max_red);
+                return py::make_tuple(s.sampling, s.pool, s.z_choices, s.target_min_red, s.target_max_red, s.randomize_ties);
             },
             [](py::tuple t) {
                 // Older pickles predate the reduction band; they load with the
                 // unbounded default, which reproduces their original ordering.
-                if (t.size() != 3 && t.size() != 5)
+                if (t.size() != 3 && t.size() != 5 && t.size() != 6)
                     throw std::runtime_error("Invalid state for TohpeSearch");
                 TohpeSearch s{t[0].cast<SamplingBudget>(), t[1].cast<SourcePool>(), t[2].cast<Int>()};
-                if (t.size() == 5) {
+                if (t.size() == 6) s.randomize_ties = t[5].cast<bool>();
+                if (t.size() >= 5) {
                     s.target_min_red = t[3].cast<Int>();
                     s.target_max_red = t[4].cast<Int>();
                 }
@@ -1064,7 +1090,7 @@ py::class_<Stats>(m, "Stats")
         .def(py::init([](PolicyScores scores, ActionSelection selection, ActionPool pool, TohpeSearch tohpe,
                          ToddSearch todd, const LegacyPrefixSearch* tohpeprefix) {
                  if (tohpeprefix) check_legacy_source(*tohpeprefix);
-                 return PolicyConfig{std::move(scores), std::move(selection), pool, std::move(tohpe),
+                 return PolicyConfig{std::move(scores), std::move(selection), std::move(pool), std::move(tohpe),
                                      std::move(todd)};
              }),
              py::arg("scores") = PolicyScores(), py::arg("selection") = ActionSelection(),

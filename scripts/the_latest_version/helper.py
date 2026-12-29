@@ -349,7 +349,11 @@ def _to_action_pool(x: Any) -> "ActionPool":
     if isinstance(x, ActionPool):
         return x
     if isinstance(x, Mapping):
-        return ActionPool(final_size=int(x.get("final_size", 16)))
+        return ActionPool(
+            final_size=int(x.get("final_size", 16)),
+            neutral_trials=int(x.get("neutral_trials", 0)),
+            neutral_pool=int(x.get("neutral_pool", -1)),
+        )
     if isinstance(x, (int, float)) and not isinstance(x, bool):
         return ActionPool(final_size=int(x))
     raise TypeError("ActionPool expects ActionPool, mapping, or integer final_size")
@@ -433,6 +437,7 @@ def _to_tohpe_search(x: Any) -> "TohpeSearch":
             pool=_to_source_pool(x.get("pool", SourcePool(keep=2, reserve=0)), default_keep=2),
             z_choices=int(x.get("z_choices", 8)),
             target_min_red=int(x.get("target_min_red", 1)),
+            randomize_ties=bool(x.get("randomize_ties", False)),
             target_max_red=int(x.get("target_max_red", 2**31 - 1)),
         )
     raise TypeError("TohpeSearch expects TohpeSearch or mapping")
@@ -579,14 +584,15 @@ def dao_rank_to_str(daos: List[Dao], ranks: List[int]):
     out["action_pool"] = object_rank_shedule_to_str(
         [dao.mode.pool for dao in daos],
         ranks,
-        lambda p: f"final:{int(p.final_size)}",
+        lambda p: (f"final:{int(p.final_size)} neutral_trials:{p.neutral_trials} "
+                   f"neutral_pool:{p.neutral_pool}"),
     )
     out["tohpe"] = object_rank_shedule_to_str(
         [dao.mode.tohpe for dao in daos],
         ranks,
         lambda t: (
             f"pool:{int(t.pool.keep)}/{int(t.pool.reserve)} z_choices:{int(t.z_choices)} "
-            f"target_red:{t.target_min_red}..{t.target_max_red} sampling:{t.sampling}"
+            f"target_red:{t.target_min_red}..{t.target_max_red} randomize_ties:{t.randomize_ties} sampling:{t.sampling}"
         ),
     )
     out["todd"] = object_rank_shedule_to_str(
@@ -1554,6 +1560,14 @@ class BaseEvaluator:
     def set_action_pool(self, x: Any = None, vals=None, *, ranks=None, values=None):
         x = _rank_args(x, vals, ranks=ranks, values=values)
         self.dao.mode.pool = _to_action_pool_schedule(x)
+
+    def set_neutral_escape(self, trials=0, *, pool=-1):
+        """Set maximum consecutive neutral steps and per-step sampling across the existing schedule."""
+        self.dao.mode.pool = RankSchedule(points=[
+            (rank, ActionPool(final_size=value.final_size, neutral_trials=int(trials),
+                              neutral_pool=int(pool)))
+            for rank, value in self.dao.mode.pool.points
+        ])
 
     def set_tohpe_search(self, x: Any = None, vals=None, *, ranks=None, values=None):
         x = _rank_args(x, vals, ranks=ranks, values=values)
