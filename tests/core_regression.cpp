@@ -455,6 +455,33 @@ void check_packed_count_storage() {
             "wide counter lost its boundary value");
 }
 
+void check_worker_workspace() {
+    const Matrix input = Matrix::from_npy(data_path("init_npy/gf_mult_Vandaele_wo_ancilla/gf2^4_410.npy").string());
+    const auto held = MatrixWithData::for_full_todd(input);
+    const auto original = held->index().buckets_num();
+    Matrix repeated(5, 70);
+    for (index_t i = 0; i < repeated.rows(); ++i)
+        repeated[i].set(69);
+    for (const auto& m : {repeated, input, Matrix(0, 0), input, repeated}) {
+        auto reused = MatrixWithData::for_full_todd(m);
+        MatrixWithData fresh(m, true);
+        require(reused->full_todd_ready() && reused->tohpe_basis() == fresh.tohpe_basis(),
+                "combined elimination changed TOHPE basis");
+        const auto& a = reused->full_todd();
+        const auto& b = fresh.full_todd();
+        require(a.LY_nonpivot == b.LY_nonpivot && a.offset == b.offset &&
+                    a.pivot_row_of_col == b.pivot_row_of_col && a.nonpivot_index == b.nonpivot_index &&
+                    a.nonpiv_cols == b.nonpiv_cols, "stale full TODD data");
+        const auto& idx = reused->index();
+        require(idx.has_canonical_rows() == fresh.index().has_canonical_rows() &&
+                    idx.buckets_num() == fresh.index().buckets_num(), "stale bucket metadata");
+        for (index_t i = 0; i < idx.buckets_num(); ++i)
+            require(idx.bucket_size(i) == fresh.index().bucket_size(i) && idx.key_of(i) == fresh.index().key_of(i),
+                    "stale bucket contents");
+        require(held->P() == input && held->index().buckets_num() == original, "live index overwritten");
+    }
+}
+
 void check_count_selection_tie_order() {
     detail::PackedCountStorage<std::uint8_t, std::uint16_t> ws;
     ws.reset(8, 8, false);
@@ -1320,6 +1347,7 @@ int main() {
         check_todd_index_duplicate_order();
         check_bucket_lengths();
         check_packed_count_storage();
+        check_worker_workspace();
         check_count_selection_tie_order();
         check_scored_count_selection();
         check_top_bucket_tie_order();

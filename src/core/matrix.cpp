@@ -268,6 +268,14 @@ void Matrix::save_npy(const std::string& npy_path) const {
     cnpypp::npy_save(npy_path, data.data(), shape, "w");
 }
 
+void Matrix::resize_zeroed(index_t rows, index_t cols) {
+    const auto stride = ceil_div64(cols);
+    data_.assign(checked_mul_size(rows, stride, "Matrix allocation overflow"), 0);
+    rows_ = rows;
+    cols_ = cols;
+    blocks_per_row_ = stride;
+}
+
 void Matrix::reset() { std::ranges::fill(data_, 0); }
 
 void Matrix::reserve_rows(index_t rows) {

@@ -257,11 +257,18 @@ static inline void or_copy_prefix_shifted(std::uint64_t* dst, std::size_t dst_nb
 }
 
 Matrix L_expansion(const Matrix& mat) {
-    const index_t n = mat.rows(), c = mat.cols();
-    if (!n || !c)
-        return Matrix(n, 0);
+    Matrix out;
+    L_expansion_into(mat, out);
+    return out;
+}
 
-    Matrix out(n, triangular_col_count(c));
+void L_expansion_into(const Matrix& mat, Matrix& out) {
+    if (&mat == &out)
+        throw std::invalid_argument("L_expansion_into requires distinct matrices");
+    const index_t n = mat.rows(), c = mat.cols();
+    out.resize_zeroed(n, n ? triangular_col_count(c) : 0);
+    if (!n || !c)
+        return;
 
     for (index_t i = 0; i < n; ++i) {
         auto            srow = mat[i];
@@ -276,7 +283,6 @@ Matrix L_expansion(const Matrix& mat) {
             or_copy_prefix_shifted(d, static_cast<std::size_t>(drow.blocks()), pos, s, static_cast<std::size_t>(L));
         }
     }
-    return out;
 }
 
 unsigned __int128 PyRNG::bounded_raw_(unsigned __int128 bound) {

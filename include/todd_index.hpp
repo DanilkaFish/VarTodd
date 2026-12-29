@@ -216,9 +216,9 @@ class BucketLengths {
   public:
     void assign(const std::vector<std::uint32_t>& counts, std::uint32_t max_count) {
         if (max_count <= std::numeric_limits<std::uint8_t>::max()) {
-            storage_ = narrow_<std::uint8_t>(counts);
+            narrow_<std::uint8_t>(counts);
         } else if (max_count <= std::numeric_limits<std::uint16_t>::max()) {
-            storage_ = narrow_<std::uint16_t>(counts);
+            narrow_<std::uint16_t>(counts);
         } else {
             storage_ = counts;
         }
@@ -264,14 +264,17 @@ class BucketLengths {
 
   private:
     template <class Count>
-    static std::vector<Count> narrow_(const std::vector<std::uint32_t>& counts) {
-        std::vector<Count> out;
+    void narrow_(const std::vector<std::uint32_t>& counts) {
+        using Buffer = std::vector<Count>;
+        if (!std::holds_alternative<Buffer>(storage_))
+            storage_.emplace<Buffer>();
+        auto& out = std::get<Buffer>(storage_);
+        out.clear();
         out.reserve(counts.size());
         for (const std::uint32_t count : counts) {
             assert(count <= std::numeric_limits<Count>::max());
             out.push_back(static_cast<Count>(count));
         }
-        return out;
     }
 
     std::variant<std::vector<std::uint8_t>, std::vector<std::uint16_t>, std::vector<std::uint32_t>> storage_;
@@ -337,6 +340,8 @@ class ToddIndex {
     std::vector<DuplicateBucket> duplicate_buckets_;
     std::vector<std::uint32_t>   duplicate_positions_;
 
+    friend class MatrixWithData;
+    void        rebuild_();
     void        build_masks_();
     void        build_row_hashes_();
     void        build_sum_buckets_();

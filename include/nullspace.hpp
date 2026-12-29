@@ -445,6 +445,10 @@ class MatrixWithData {
   public:
     explicit MatrixWithData(Matrix P, bool build_full_todd = true, int lazy_mode = 0);
 
+    // For an iteration known to need both bases and the materialized index.
+    // Only recycle the previous worker-local instance after its last user leaves.
+    static std::shared_ptr<MatrixWithData> for_full_todd(const Matrix& input);
+
     const ToddIndex& index() const;
     bool has_index() const noexcept { return index_.has_value(); }
     int lazy_mode() const noexcept { return lazy_mode_; }
@@ -477,6 +481,7 @@ class MatrixWithData {
     bool                full_todd_ready() const noexcept { return full_todd_.has_value(); }
 
   private:
+    MatrixWithData() = default;
     Matrix                              P_;
     Matrix                              tohpe_basis_;
     mutable std::optional<ToddIndex> index_;

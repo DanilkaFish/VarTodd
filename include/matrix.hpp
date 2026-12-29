@@ -367,6 +367,7 @@ class Matrix {
     Matrix& operator=(const Matrix&) = default;
 
     void reset();
+    void resize_zeroed(index_t rows, index_t cols);
     void reserve_rows(index_t rows);
     auto rows() const noexcept -> index_t { return rows_; }
     auto cols() const noexcept -> index_t { return cols_; }

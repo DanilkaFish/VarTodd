@@ -59,6 +59,7 @@ Matrix        row_dependency_basis(Matrix&& A);
 Matrix        basis_gauss_elimination(Matrix&& A);
 Matrix        extract_basis(const Matrix& kernel, const PivotMap& pivots);
 Matrix        L_expansion(const Matrix& mat);
+void          L_expansion_into(const Matrix& mat, Matrix& out);
 std::ostream& operator<<(std::ostream& os, const Matrix& mat);
 
 } // namespace todd

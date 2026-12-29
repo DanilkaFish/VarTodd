@@ -1099,7 +1099,9 @@ py::class_<Stats>(m, "Stats")
             if (tohpe_mode < 0) {
                 tohpe_mode = default_tohpe_mode(pcfg, cur_mat.rows());
             }
-            auto data = std::make_shared<MatrixWithData>(std::move(cur_mat), build_full_todd, tohpe_mode);
+            auto data = build_full_todd && tohpe_mode == 0 && pcfg.todd.pool.keep > 0
+                            ? MatrixWithData::for_full_todd(cur_mat)
+                            : std::make_shared<MatrixWithData>(std::move(cur_mat), build_full_todd, tohpe_mode);
             return policy_iteration_impl(data, pcfg, seed, add_seed);
         },
         py::arg("cur_mat"), py::arg("policy_cfg") = PolicyConfig{}, py::arg("seed") = 21, py::arg("add_seed") = 0,

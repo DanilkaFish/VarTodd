@@ -45,7 +45,12 @@ template <class T> static std::size_t vector_storage_bytes(const std::vector<T>&
     return values.capacity() * sizeof(T);
 }
 
-ToddIndex::ToddIndex(const Matrix& P) : P_(P), m_(P.rows()), n_bits_(P.cols()) {
+ToddIndex::ToddIndex(const Matrix& P) : P_(P) { rebuild_(); }
+
+void ToddIndex::rebuild_() {
+    m_ = P_.rows();
+    n_bits_ = P_.cols();
+    canonical_rows_ = true;
     build_masks_();
     build_row_hashes_();
     build_sum_buckets_();
@@ -187,7 +192,8 @@ void ToddIndex::build_sum_buckets_() {
     require_u32_capacity(row_count, "ToddIndex row count exceeds 32-bit entry storage");
 
     single_id_.assign(row_count, 0);
-    pair_id_.assign(pair_count, 0);
+    // Every entry is overwritten in the pair loop.
+    pair_id_.resize(pair_count);
 
     const std::size_t table_capacity = flat_table_capacity(sum_count);
     lookup_slots_.assign(table_capacity, 0);
@@ -203,9 +209,20 @@ void ToddIndex::build_sum_buckets_() {
     representative_pos_.reserve(sum_count);
     duplicate_buckets_.clear();
     duplicate_positions_.clear();
-    std::vector<std::uint32_t> build_lengths;
+    // Construction scratch is never referenced by a completed index. Avoid
+    // retaining quadratic allocations from unusually large matrices.
+    struct Scratch {
+        std::vector<std::uint32_t> lengths;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> duplicates;
+    };
+    static thread_local Scratch worker;
+    Scratch transient;
+    auto& scratch = sum_count <= (1u << 21) ? worker : transient;
+    auto& build_lengths = scratch.lengths;
+    auto& duplicate_build = scratch.duplicates;
+    build_lengths.clear();
     build_lengths.reserve(sum_count);
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> duplicate_build;
+    duplicate_build.clear();
 
     pair_row_off_.assign(row_count + 1, 0);
     std::size_t pair_off = 0;

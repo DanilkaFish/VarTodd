@@ -164,15 +164,26 @@ static auto build_tohpe_basis_precompute(const Matrix& P) -> Matrix {
 }
 
 // Build both TOHPE and full-TODD data from one elimination pass over L(P).
-static auto build_matrix_with_data_precompute(const Matrix& P)
-    -> std::pair<Matrix, MatrixWithData::FullToddData> {
+static Matrix build_matrix_with_data_precompute(const Matrix& P, MatrixWithData::FullToddData& out) {
     if (P.rows() == 0) {
-        return {Matrix(0, 0), MatrixWithData::FullToddData{}};
+        out = {};
+        return Matrix(0, 0);
     }
 
-    Matrix   L = L_expansion(P);
-    Matrix   Y = Matrix::identity(P.rows());
-    PivotMap pivots;
+    struct EliminationScratch {
+        Matrix L, Y;
+        PivotMap pivots;
+        std::vector<index_t> pivot_rows;
+    };
+    static thread_local EliminationScratch worker;
+    EliminationScratch transient;
+    // Bound retained scratch even for very wide or tall outliers.
+    auto& work = P.rows() <= 4096 && P.cols() <= 256 ? worker : transient;
+    auto& [L, Y, pivots, pivot_source_rows] = work;
+    L_expansion_into(P, L);
+    Y.resize_zeroed(P.rows(), P.rows());
+    for (index_t i = 0; i < P.rows(); ++i)
+        Y[i].set(i);
     pivots.reset(L.cols());
     gauss_elimination_inplace_rref(L, Y, pivots);
 
@@ -182,12 +193,11 @@ static auto build_matrix_with_data_precompute(const Matrix& P)
     assert(rows_are_linearly_independent(tohpe_basis));
 #endif
 
-    MatrixWithData::FullToddData out;
     const index_t                n         = P.cols();
     const index_t                full_cols = L.cols();
 
     out.pivot_row_of_col.assign(static_cast<std::size_t>(full_cols), MatrixWithData::FullToddData::npos);
-    std::vector<index_t> pivot_source_rows;
+    pivot_source_rows.clear();
     pivot_source_rows.reserve(pivots.size());
     for (index_t pivot_col = 0; pivot_col < full_cols; ++pivot_col) {
         auto row = pivots.get(pivot_col);
@@ -227,8 +237,9 @@ static auto build_matrix_with_data_precompute(const Matrix& P)
     }
     out.nonpiv_cols = nonpiv_cols;
 
-    Matrix LY_nonpivot(static_cast<index_t>(pivot_source_rows.size()),
-                       checked_index_add(nonpiv_cols, P.rows(), "FullToddData matrix width overflow"));
+    auto& LY_nonpivot = out.LY_nonpivot;
+    LY_nonpivot.resize_zeroed(static_cast<index_t>(pivot_source_rows.size()),
+                              checked_index_add(nonpiv_cols, P.rows(), "FullToddData matrix width overflow"));
     for (index_t r = 0; r < LY_nonpivot.rows(); ++r) {
         auto       dst = LY_nonpivot[r];
         const auto lr  = L[pivot_source_rows[static_cast<std::size_t>(r)]];
@@ -244,8 +255,7 @@ static auto build_matrix_with_data_precompute(const Matrix& P)
             or_shifted(dst, nonpiv_cols, yr);
         }
     }
-    out.LY_nonpivot = std::move(LY_nonpivot);
-    return {std::move(tohpe_basis), std::move(out)};
+    return tohpe_basis;
 }
 
 static void or_shifted(RowView dst, index_t offset, RowCView src) noexcept {
@@ -304,6 +314,32 @@ MatrixWithData::MatrixWithData(Matrix P, bool build_full_todd, int lazy_mode)
 #endif
 }
 
+std::shared_ptr<MatrixWithData> MatrixWithData::for_full_todd(const Matrix& input) {
+    // Never overwrite a matrix still held by a generator or a caller. Take
+    // the slot out of circulation until the entire rebuild has succeeded.
+    static thread_local std::shared_ptr<MatrixWithData> slot;
+    auto data = slot.use_count() == 1 ? std::move(slot)
+                                      : std::shared_ptr<MatrixWithData>(new MatrixWithData);
+    data->row_bucket_calls = data->source_cache_hits = 0;
+    data->topk_cache_entries = data->topk_cache_bytes = 0;
+    data->candidate_seconds = data->bucket_seconds = 0;
+    data->P_ = input;
+    data->can_build_full_todd_ = true;
+    if (!data->full_todd_)
+        data->full_todd_.emplace();
+    data->tohpe_basis_ = build_matrix_with_data_precompute(data->P_, *data->full_todd_);
+    if (data->index_)
+        data->index_->rebuild_();
+    else
+        data->index_.emplace(data->P_);
+
+    // Keep only one ordinary-sized index per worker. A large outlier is
+    // released as soon as this iteration finishes.
+    if (input.cols() <= 256 && data->index_->storage_bytes() <= (64u << 20))
+        slot = data;
+    return data;
+}
+
 const ToddIndex& MatrixWithData::index() const {
     if (!index_) index_.emplace(P_);
     return *index_;
@@ -345,11 +381,10 @@ const MatrixWithData::FullToddData& MatrixWithData::full_todd() const {
     if (!can_build_full_todd_)
         throw std::runtime_error("MatrixWithData was constructed without full TODD data");
     if (!full_todd_) {
-        auto precomputed = build_matrix_with_data_precompute(P_);
-#ifndef NDEBUG
-        assert(precomputed.first == tohpe_basis_);
-#endif
-        full_todd_ = std::move(precomputed.second);
+        FullToddData precomputed;
+        [[maybe_unused]] auto basis = build_matrix_with_data_precompute(P_, precomputed);
+        assert(basis == tohpe_basis_);
+        full_todd_ = std::move(precomputed);
     }
     return *full_todd_;
 }
