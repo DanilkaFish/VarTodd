@@ -3,61 +3,26 @@ from typing import List, Tuple
 from collections import Counter
 import sys
 
-def invert_matrix(matrix: np.matrix):
-    if len(matrix.shape) != 2 or matrix.shape[0] != matrix.shape[1]:
-        raise ValueError("Input must be a square matrix")
-    
-    if not np.all((matrix == 0) | (matrix == 1)):
-        raise ValueError("Matrix elements must be 0 or 1")
-    
-    n = matrix.shape[0]
-    
-    augmented = np.hstack([matrix.astype(int), np.eye(n, dtype=int)])
-    
-    for col in range(n):
-        pivot_row = None
-        for row in range(col, n):
-            if augmented[row, col] == 1:
-                pivot_row = row
-                break
-        
-        if pivot_row is None:
-            return None
-        
-        if pivot_row != col:
-            augmented[[col, pivot_row]] = augmented[[pivot_row, col]]
-        
-        for row in range(n):
-            if row != col and augmented[row, col] == 1:
-                augmented[row] ^= augmented[col]
-    inverse = augmented[:, n:]
-    
-    return inverse
-
 def build_q_matrix(poly_coeffs):
-    n = len(poly_coeffs) - 1
-    Q = [[0 for _ in range(n)] for _ in range(n)]
-    
-    Q[0] = [poly_coeffs[n-j] % 2 for j in range(n)]
-    
-    for i in range(1, n):
-        prev_row = Q[i-1]
-        new_row = [0] * n
-        
-        for j in range(1, n):
-            new_row[j] = prev_row[j-1]
+    """Row i contains x^(m+i) mod p in ascending order of degree."""
+    m = len(poly_coeffs) - 1
+    if m < 1 or poly_coeffs[-1] != 1:
+        raise ValueError("Expected a monic polynomial of positive degree")
 
-        if prev_row[-1] == 1:
-            for j in range(n):
-                new_row[j] = (new_row[j] + poly_coeffs[n-j]) % 2
-        Q[i] = new_row
-    
-    return np.array(Q).T
+    reduction = np.asarray(poly_coeffs[:-1], dtype=int) % 2
+    rows = np.zeros((m, m), dtype=int)
+    rows[0] = reduction
+    for i in range(1, m):
+        previous = rows[i - 1]
+        rows[i, 1:] = previous[:-1]
+        if previous[-1]:
+            rows[i] ^= reduction
+    return rows
 
 def gf_mult_synt_rec(A: np.matrix, B: np.matrix, C: np.matrix, D: np.matrix, ccz_list: List):
     s = A.shape[0] 
     if s == 1:
-        if A.sum() > 0 and B.sum() > 0 and B.sum() > 0:
+        if A.sum() > 0 and B.sum() > 0 and C.sum() > 0:
             ccz_list.append((A[0], B[0], C[0]))
         return 
     
@@ -81,7 +46,7 @@ def gf_mult_synt_rec(A: np.matrix, B: np.matrix, C: np.matrix, D: np.matrix, ccz
     gf_mult_synt_rec(AL.copy(), BL.copy(), (CL + CR) % 2, (DL + CR) % 2, ccz_list )
 
 def gf_mult_synt(p: List[int]):
-    D = invert_matrix(build_q_matrix(p))
+    D = build_q_matrix(p)
     A = np.eye(len(p) - 1)
     B = np.eye(len(p) - 1)
     C = np.eye(len(p) - 1)
