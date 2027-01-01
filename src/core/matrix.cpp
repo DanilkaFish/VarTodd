@@ -2,7 +2,9 @@
 
 #include <algorithm>
 
+#ifdef VARTODD_ENABLE_NPY
 #include <cnpy++.hpp>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -18,11 +20,13 @@ static std::size_t checked_mul_size(std::size_t a, std::size_t b, const char* wh
     return a * b;
 }
 
+#ifdef VARTODD_ENABLE_NPY
 static std::size_t checked_add_size(std::size_t a, std::size_t b, const char* what) {
     if (b > std::numeric_limits<std::size_t>::max() - a)
         throw std::overflow_error(what);
     return a + b;
 }
+#endif
 
 static index_t checked_tensor_bits(index_t n) {
     const auto N  = static_cast<std::size_t>(n);
@@ -42,6 +46,7 @@ static bool points_into_storage(const std::vector<uint64_t>& storage, const uint
     return !less(p, begin) && less(p, end);
 }
 
+#ifdef VARTODD_ENABLE_NPY
 static Matrix canonicalize_rows(std::vector<Row>&& rows, index_t cols) {
     struct RowEntry {
         Row         row;
@@ -103,6 +108,7 @@ static Matrix canonicalize_rows(std::vector<Row>&& rows, index_t cols) {
     }
     return out;
 }
+#endif
 
 static inline uint64_t mix64(uint64_t x) noexcept {
     x ^= x >> 33;
@@ -206,6 +212,7 @@ Matrix Matrix::from_rows(const std::vector<Row>& rows) {
     return M;
 }
 
+#ifdef VARTODD_ENABLE_NPY
 Matrix Matrix::from_npy(const std::string& npy_path) {
     // Load, canonicalize, and compact a uint8 GF(2) matrix from NumPy storage.
     cnpypp::NpyArray arr = cnpypp::npy_load(npy_path);
@@ -266,6 +273,15 @@ void Matrix::save_npy(const std::string& npy_path) const {
     std::vector<std::uint64_t> shape = {static_cast<std::uint64_t>(n_rows), static_cast<std::uint64_t>(n_cols)};
 
     cnpypp::npy_save(npy_path, data.data(), shape, "w");
+}
+#endif
+
+void Matrix::resize_zeroed(index_t rows, index_t cols) {
+    const auto stride = ceil_div64(cols);
+    data_.assign(checked_mul_size(rows, stride, "Matrix allocation overflow"), 0);
+    rows_ = rows;
+    cols_ = cols;
+    blocks_per_row_ = stride;
 }
 
 void Matrix::reset() { std::ranges::fill(data_, 0); }

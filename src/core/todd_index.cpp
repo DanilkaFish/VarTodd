@@ -1,4 +1,8 @@
 #include "todd_index.hpp"
+#include "random.hpp"
+
+#include <cmath>
+#include <map>
 
 #include <algorithm>
 #include <bit>
@@ -45,7 +49,12 @@ template <class T> static std::size_t vector_storage_bytes(const std::vector<T>&
     return values.capacity() * sizeof(T);
 }
 
-ToddIndex::ToddIndex(const Matrix& P) : P_(P), m_(P.rows()), n_bits_(P.cols()) {
+ToddIndex::ToddIndex(const Matrix& P) : P_(P) { rebuild_(); }
+
+void ToddIndex::rebuild_() {
+    m_ = P_.rows();
+    n_bits_ = P_.cols();
+    canonical_rows_ = true;
     build_masks_();
     build_row_hashes_();
     build_sum_buckets_();
@@ -187,7 +196,8 @@ void ToddIndex::build_sum_buckets_() {
     require_u32_capacity(row_count, "ToddIndex row count exceeds 32-bit entry storage");
 
     single_id_.assign(row_count, 0);
-    pair_id_.assign(pair_count, 0);
+    // Every entry is overwritten in the pair loop.
+    pair_id_.resize(pair_count);
 
     const std::size_t table_capacity = flat_table_capacity(sum_count);
     lookup_slots_.assign(table_capacity, 0);
@@ -199,13 +209,16 @@ void ToddIndex::build_sum_buckets_() {
                              : static_cast<std::uint32_t>((std::uint32_t{1} << slot_id_bits_) - 1U);
 
     representative_pos_.clear();
-    max_bucket_ = 0;
     representative_pos_.reserve(sum_count);
     duplicate_buckets_.clear();
     duplicate_positions_.clear();
-    std::vector<std::uint32_t> build_lengths;
-    build_lengths.reserve(sum_count);
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> duplicate_build;
+    // Construction scratch is never referenced by a completed index. Avoid
+    // retaining quadratic allocations from unusually large matrices.
+    using Duplicates = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+    static thread_local Duplicates worker;
+    Duplicates transient;
+    auto& duplicate_build = sum_count <= (1u << 21) ? worker : transient;
+    duplicate_build.clear();
 
     pair_row_off_.assign(row_count + 1, 0);
     std::size_t pair_off = 0;
@@ -229,11 +242,8 @@ void ToddIndex::build_sum_buckets_() {
         const auto [id, inserted] = get_bucket_id_(hP_[static_cast<std::size_t>(i)], row, source_pos);
         if (!inserted || row.none())
             canonical_rows_ = false;
-        if (inserted)
-            build_lengths.push_back(0);
-        else
+        if (!inserted)
             duplicate_build.emplace_back(id, source_pos);
-        ++build_lengths[static_cast<std::size_t>(id)];
         single_id_[static_cast<std::size_t>(i)] = id;
     }
     std::size_t pair_pos = 0;
@@ -241,6 +251,16 @@ void ToddIndex::build_sum_buckets_() {
         const auto*   ri = row_data[static_cast<std::size_t>(i)];
         const HashKey hi = hP_[static_cast<std::size_t>(i)];
         for (index_t j = i + 1; j < n; ++j) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+            // Overlap random slot loads on large tables. Only hint at the
+            // first probe, leaving collision resolution and insertion in order.
+            constexpr std::size_t min_slots = (2u << 20) / sizeof(std::uint32_t);
+            constexpr index_t lookahead = 18;
+            if (table_capacity >= min_slots && j + lookahead < n) {
+                const auto slot = HashKeyHash::mix(hi ^ hP_[j + lookahead]) & lookup_mask_;
+                __builtin_prefetch(lookup_slots_.data() + slot, 1, 1);
+            }
+#endif
             const auto*   rj = row_data[static_cast<std::size_t>(j)];
             const HashKey hk = hi ^ hP_[static_cast<std::size_t>(j)];
             for (index_t k = 0; k < nb; ++k)
@@ -251,21 +271,15 @@ void ToddIndex::build_sum_buckets_() {
 
             const auto source_pos = static_cast<std::uint32_t>(row_count + pair_pos);
             const auto [id, inserted] = get_bucket_id_(hk, sumv, source_pos);
-            if (inserted)
-                build_lengths.push_back(0);
-            else
+            if (!inserted)
                 duplicate_build.emplace_back(id, source_pos);
-            ++build_lengths[static_cast<std::size_t>(id)];
             pair_id_[pair_pos++] = id;
         }
     }
 
-    std::uint32_t max_bucket = 0;
-    for (const std::uint32_t len : build_lengths)
-        max_bucket = std::max(max_bucket, len);
-    max_bucket_ = static_cast<index_t>(max_bucket);
-    bucket_len_.assign(build_lengths, max_bucket);
-
+    // Every bucket has a representative. Only duplicate groups change
+    // the maximum or need a length other than one in the compact array.
+    std::uint32_t max_bucket = representative_pos_.empty() ? 0 : 1;
     std::ranges::sort(duplicate_build);
     duplicate_positions_.reserve(duplicate_build.size());
     duplicate_buckets_.reserve(duplicate_build.size());
@@ -279,9 +293,12 @@ void ToddIndex::build_sum_buckets_() {
         }
         const auto end = static_cast<std::uint32_t>(duplicate_positions_.size());
         duplicate_buckets_.push_back(DuplicateBucket{.id = id, .begin = begin, .end = end});
-        assert(bucket_size(id) == static_cast<index_t>(end - begin + 1));
+        max_bucket = std::max(max_bucket, duplicate_buckets_.back().size());
         i = j;
     }
+
+    max_bucket_ = max_bucket;
+    bucket_len_.assign(representative_pos_.size(), max_bucket, duplicate_buckets_);
 
     hP_.clear();
     hP_.shrink_to_fit();
@@ -332,57 +349,96 @@ std::size_t ToddIndex::storage_bytes() const noexcept {
            vector_storage_bytes(pair_id_) + vector_storage_bytes(lookup_slots_) +
            vector_storage_bytes(representative_pos_) + vector_storage_bytes(pair_row_off_) +
            bucket_len_.storage_bytes() + vector_storage_bytes(duplicate_buckets_) +
-           vector_storage_bytes(duplicate_positions_) + vector_storage_bytes(scratch_bucket_id_sizes_);
+           vector_storage_bytes(duplicate_positions_);
 }
 
-std::vector<ToddIndex::BucketIdSize>& ToddIndex::sum_bucket_id_sizes_scratch() const {
-    scratch_bucket_id_sizes_.clear();
-    scratch_bucket_id_sizes_.reserve(bucket_len_.size());
-    bucket_len_.with_values([&](const auto& lengths) {
-        for (std::uint32_t id = 0; id < lengths.size(); ++id)
-            scratch_bucket_id_sizes_.emplace_back(id, static_cast<std::uint32_t>(lengths[id]));
-    });
-    return scratch_bucket_id_sizes_;
+ToddIndex::BucketOrder::BucketOrder(const ToddIndex& index, double temperature, double random_fraction, PyRNG& rng)
+    : index_(index), rng_(rng), temperature_(temperature), random_fraction_(random_fraction) {
+    // Duplicate records are already sorted by ID. Pop from the back for
+    // ascending tie order. The often quadratic singleton group stays implicit.
+    std::map<std::uint32_t, std::vector<std::uint32_t>> by_size;
+    for (auto it = index.duplicate_buckets_.rbegin(); it != index.duplicate_buckets_.rend(); ++it)
+        by_size[it->size()].push_back(it->id);
+    const auto singles = index.buckets_num() - index.duplicate_buckets_.size();
+    if (singles)
+        groups_.push_back({1, {}, singles, 1.0});
+    for (auto& [size, ids] : by_size) {
+        const auto count = ids.size();
+        groups_.push_back({size, std::move(ids), count, 1.0});
+    }
 }
 
-std::vector<ToddIndex::BucketIdSize>& ToddIndex::top_sum_bucket_id_sizes_scratch(std::size_t max_count) const {
-    scratch_bucket_id_sizes_.clear();
-    const std::size_t N = bucket_len_.size();
-    if (N == 0 || max_count == 0)
-        return scratch_bucket_id_sizes_;
+std::size_t ToddIndex::BucketOrder::choose_group(bool uniform) {
+    if (groups_.size() == 1 || (!uniform && temperature_ == 0))
+        return groups_.size() - 1;
 
-    const std::size_t cap = std::min(N, max_count);
-    bucket_len_.with_values([&](const auto& lengths) {
-        auto better = [&](std::size_t a, std::size_t b) {
-            return lengths[a] != lengths[b] ? lengths[a] > lengths[b] : a < b;
-        };
-
-        std::vector<std::size_t> idx;
-        if (cap == N) {
-            idx.resize(N);
-            for (std::size_t i = 0; i < N; ++i)
-                idx[i] = i;
-            std::sort(idx.begin(), idx.end(), better);
-        } else {
-            idx.reserve(cap);
-            for (std::size_t id = 0; id < N; ++id) {
-                if (idx.size() < cap) {
-                    idx.push_back(id);
-                    std::push_heap(idx.begin(), idx.end(), better);
-                } else if (better(id, idx.front())) {
-                    std::pop_heap(idx.begin(), idx.end(), better);
-                    idx.back() = id;
-                    std::push_heap(idx.begin(), idx.end(), better);
-                }
-            }
-            std::sort(idx.begin(), idx.end(), better);
-        }
-
-        scratch_bucket_id_sizes_.reserve(idx.size());
-        for (auto id : idx)
-            scratch_bucket_id_sizes_.emplace_back(static_cast<std::uint32_t>(id),
-                                                  static_cast<std::uint32_t>(lengths[id]));
-    });
-    return scratch_bucket_id_sizes_;
+    // Sequential weighted draws without replacement give the same distribution
+    // as Gumbel ranking log(1+size), with no per-bucket logarithms or sorting.
+    if (!uniform && weight_base_ != groups_.back().size) {
+        weight_base_ = groups_.back().size;
+        for (auto& g : groups_)
+            g.weight = std::exp((std::log1p(g.size) - std::log1p(weight_base_)) / temperature_);
+    }
+    auto mass = [uniform](const Group& g) { return g.remaining * (uniform ? 1.0 : g.weight); };
+    double total = 0;
+    for (const auto& g : groups_)
+        total += mass(g);
+    double draw = rng_.rand_double(0, total);
+    for (std::size_t i = 0; i + 1 < groups_.size(); ++i) {
+        draw -= mass(groups_[i]);
+        if (draw < 0)
+            return i;
+    }
+    return groups_.size() - 1;
 }
+
+std::uint32_t ToddIndex::BucketOrder::take_singleton(std::uint32_t pos, std::uint32_t last) {
+    if (temperature_ == 0 && random_fraction_ == 0) {
+        while (index_.bucket_size(next_singleton_) != 1)
+            ++next_singleton_;
+        return next_singleton_++;
+    }
+    // Sparse Fisher-Yates over singleton ordinals. Only visited positions
+    // need storage, even when the hard limit is unbounded.
+    auto ordinal = [&](std::uint32_t i) {
+        auto it = swaps_.find(i);
+        return it == swaps_.end() ? i : it->second;
+    };
+    const auto& dup = index_.duplicate_buckets_;
+    const auto rank = index_.buckets_num() - dup.size() - 1 - ordinal(pos);
+    if (pos != last)
+        swaps_[pos] = ordinal(last);
+    swaps_.erase(last);
+    // Before duplicate record i there are exactly id[i] - i singletons.
+    std::size_t lo = 0, hi = dup.size();
+    while (lo < hi) {
+        const auto mid = lo + (hi - lo) / 2;
+        if (dup[mid].id - mid <= rank)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return static_cast<std::uint32_t>(rank + lo);
+}
+
+ToddIndex::BucketIdSize ToddIndex::BucketOrder::next() {
+    assert(!groups_.empty());
+    const bool uniform = random_fraction_ > 0 && rng_.rand_double(0, 1) < random_fraction_;
+    const auto i = choose_group(uniform);
+    auto& group = groups_[i];
+    const auto size = group.size;
+    const auto last = static_cast<std::uint32_t>(--group.remaining);
+    const auto pos = (uniform || temperature_ > 0) ? static_cast<std::uint32_t>(rng_.rand_int(0, last)) : last;
+    std::uint32_t id;
+    if (size == 1) {
+        id = take_singleton(pos, last);
+    } else {
+        id = group.ids[pos];
+        group.ids[pos] = group.ids[last];
+    }
+    if (!group.remaining)
+        groups_.erase(groups_.begin() + i);
+    return {id, size};
+}
+
 } // namespace todd

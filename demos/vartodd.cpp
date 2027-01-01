@@ -106,31 +106,35 @@ int main(int argc, char* argv[]) {
                       static_cast<Int>(vm["z-max-buckets"].as<int>()),
                       static_cast<float>(vm["z-temperature"].as<double>()),
                       static_cast<float>(vm["z-random-fraction"].as<double>())}};
-    policy_cfg.scores.exploration.weights[0] = vm["escore-wred"].as<int>();
-    policy_cfg.scores.final.weights[0]       = vm["fscore-wred"].as<int>();
-	
-	auto init_matrix = Matrix::from_npy(filename);
-	auto finit_matrix = init_matrix;
-	std::cerr << init_matrix.rows() << " " << init_matrix.cols() << std::endl;
-	auto md_ptr = std::make_shared<MatrixWithData>(MatrixWithData(std::move(init_matrix)));
-	auto result = policy_iteration_impl(md_ptr, policy_cfg, vm["seed"].as<int>(), 1);
-	auto rank = result.states.back().rows();
-	while (result.states.size() >= 1) {
-		std::cerr << "total reduction : " << result.chosen.back().reduction << "    from source -- "
-				  << ((result.chosen.back().k == k_single_sentinel<Int>()) ? "tohpe" : "todd") << std::endl
-				  << result.states.back().rows() << " " << result.states.back().cols() << std::endl;
-		rank = result.states.back().rows();
-		finit_matrix = result.states.front();
-		result = policy_iteration_impl(std::make_shared<MatrixWithData>(MatrixWithData(std::move(result.states.back()))), policy_cfg, vm["seed"].as<int>());
-	}
-    std::string output = vm["output_file"].as<std::string>();
-    if (!output.empty()) {
-        finit_matrix.save_npy(output);
-        std::cerr << "Saved output matrix to: " << output << std::endl;
-    } else {
-        std::cerr << "No output file provided; skipping save." << std::endl;
+    auto wred_program = [](int wred, PolicySite site) {
+        return PolicyProgram(
+            {Instr{Op::LoadKnob, static_cast<std::uint16_t>(Knob::red)}, Instr{Op::LoadConst, 0},
+             Instr{Op::Mul, 0}},
+            {static_cast<float>(wred)}, 0, site);
+    };
+    policy_cfg.scores.exploration = wred_program(vm["escore-wred"].as<int>(), PolicySite::ExplorationPool);
+    policy_cfg.scores.final       = wred_program(vm["fscore-wred"].as<int>(), PolicySite::Finalization);
+
+    Matrix current = Matrix::from_npy(filename);
+    const Tensor3D signature(current);
+    const auto seed = vm["seed"].as<int>();
+    std::cerr << current.rows() << " " << current.cols() << '\n';
+    for (index_t step = 0; ; ++step) {
+        // The index references its owner's matrix. Construct the owner in place.
+        auto data = std::make_shared<MatrixWithData>(current);
+        auto result = policy_iteration_impl(data, policy_cfg, seed, step == 0 ? 1 : 0);
+        if (result.states.empty()) break;
+        const auto& action = result.chosen.front();
+        current = std::move(result.states.front());
+        std::cerr << "total reduction : " << action.reduction << "    from source -- "
+                  << (action.source == CandidateSourceTohpe ? "tohpe" : "todd") << '\n'
+                  << current.rows() << " " << current.cols() << '\n';
     }
-	if (Tensor3D(init_matrix) != Tensor3D(finit_matrix)) {
-		throw std::runtime_error("CORE LINALG ERROR");
-	}
+    if (signature != Tensor3D(current))
+        throw std::runtime_error("Reduction changed the input tensor");
+    const auto output = vm["output_file"].as<std::string>();
+    if (!output.empty()) {
+        current.save_npy(output);
+        std::cerr << "Saved output matrix to: " << output << '\n';
+    }
 }

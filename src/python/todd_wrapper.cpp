@@ -37,11 +37,18 @@ static Row bitvec_from_list(std::size_t n, const std::vector<bool>& bits) {
     return bv;
 }
 
-static bool todd_search_disabled(const PolicyConfig& config) {
-    return std::max(config.todd.pool.keep, static_cast<Int>(0)) == 0 &&
-           std::max(config.todd.pool.reserve, static_cast<Int>(0)) == 0 &&
-           std::max(config.tohpeprefix.pool.keep, static_cast<Int>(0)) == 0 &&
-           std::max(config.tohpeprefix.pool.reserve, static_cast<Int>(0)) == 0;
+// Older saved paths and frozen policies carry a disabled third source.
+// Keep the pickle layout at the Python boundary only.
+struct LegacyPrefixSearch {
+    SamplingBudget sampling;
+    SourcePool pool;
+    Int actions_per_bucket;
+    ZBucketSearch buckets;
+};
+
+static void check_legacy_source(const LegacyPrefixSearch& legacy) {
+    if (legacy.pool.keep > 0 || legacy.pool.reserve > 0)
+        throw py::value_error("TOHPEprefix has been removed. Use TohpeSearch or ToddSearch.");
 }
 
 // Lazy TOHPE is useful for a small number of non-one-hot probes, but repeated
@@ -51,7 +58,7 @@ static bool todd_search_disabled(const PolicyConfig& config) {
 // indexed search winning at dense=4.  Sparse-only lazy search remained faster
 // through roughly rows/32 probes.  Keep the sparse threshold matrix-scaled.
 static int default_tohpe_mode(const PolicyConfig& config, index_t rows) {
-    if (!todd_search_disabled(config))
+    if (config.todd.enabled())
         return 0;
 
     const auto sparse = std::max(config.tohpe.sampling.sparse, static_cast<Int>(0));
@@ -206,7 +213,7 @@ static py::tuple candidate_to_tuple(const CandidateExport& c) {
     py::object l  = (c.l == k_single_sentinel<Int>()) ? py::none() : py::object(py::int_(c.l));
     return py::make_tuple(c.pool_score, c.final_score, c.reduction, k, l, c.basis_dim, c.bucket_size, tD,
                           c.num_better_dim, c.num_better_red, c.num_better_pool_score, c.pool_size,
-                          c.pool_tohpe_size, c.pool_tohpeprefix_size, c.pool_todd_size, c.source);
+                          c.pool_tohpe_size, 0, c.pool_todd_size, c.source);
 }
 
 struct PyTohpeGenerator {
@@ -443,7 +450,7 @@ py::class_<CandidateExport>(m, "CandidateExport")
     .def_readwrite("num_better_pool_score", &CandidateExport::num_better_pool_score)
     .def_readwrite("pool_size", &CandidateExport::pool_size)
     .def_readwrite("pool_tohpe_size", &CandidateExport::pool_tohpe_size)
-    .def_readwrite("pool_tohpeprefix_size", &CandidateExport::pool_tohpeprefix_size)
+    .def_property_readonly("pool_tohpeprefix_size", [](const CandidateExport&) { return 0; })
     .def_readwrite("pool_todd_size", &CandidateExport::pool_todd_size)
     .def_readwrite("src", &CandidateExport::src)
     .def_readwrite("source", &CandidateExport::source)
@@ -455,7 +462,6 @@ py::class_<CandidateExport>(m, "CandidateExport")
                 ", bucket_size=" + int_repr(c.bucket_size) +
                 ", pool_size=" + int_repr(c.pool_size) +
                 ", pool_tohpe_size=" + int_repr(c.pool_tohpe_size) +
-                ", pool_tohpeprefix_size=" + int_repr(c.pool_tohpeprefix_size) +
                 ", pool_todd_size=" + int_repr(c.pool_todd_size) +
                 ", source=" + int_repr(c.source) + ")";
     })
@@ -475,7 +481,7 @@ py::class_<CandidateExport>(m, "CandidateExport")
                 c.num_better_pool_score,
                 c.pool_size,
                 c.pool_tohpe_size,
-                c.pool_tohpeprefix_size,
+                0,
                 c.pool_todd_size,
                 c.source,
                 c.src
@@ -502,7 +508,6 @@ py::class_<CandidateExport>(m, "CandidateExport")
                 c.pool_size = t[11].cast<decltype(c.pool_size)>();
                 c.pool_tohpe_size = t[12].cast<decltype(c.pool_tohpe_size)>();
                 if (t.size() >= 16) {
-                    c.pool_tohpeprefix_size = t[13].cast<decltype(c.pool_tohpeprefix_size)>();
                     c.pool_todd_size = t[14].cast<decltype(c.pool_todd_size)>();
                     c.source = t[15].cast<decltype(c.source)>();
                 } else {
@@ -520,6 +525,8 @@ py::class_<Stats>(m, "Stats")
     .def(py::init<>())
     .def_readwrite("total", &Stats::total)
     .def_readwrite("z_researched", &Stats::z_researched)
+    .def_readonly("todd_screened", &Stats::todd_screened)
+    .def_readonly("todd_skipped", &Stats::todd_skipped)
     .def_readwrite("nonzero", &Stats::nonzero)
     .def_readwrite("evaluated", &Stats::evaluated)
     .def_readwrite("rejected", &Stats::rejected)
@@ -529,7 +536,7 @@ py::class_<Stats>(m, "Stats")
     .def_readwrite("mean_score", &Stats::mean_score)
     .def_readwrite("accepted", &Stats::accepted)
     .def_readwrite("accepted_tohpe", &Stats::accepted_tohpe)
-    .def_readwrite("accepted_tohpeprefix", &Stats::accepted_tohpeprefix)
+    .def_property_readonly("accepted_tohpeprefix", [](const Stats&) { return 0; })
     .def_readwrite("accepted_todd", &Stats::accepted_todd)
     .def_readwrite("max_tohpe_dim", &Stats::max_final_tohpe_dim)
     .def_readwrite("mean_tohpe_dim", &Stats::mean_final_tohpe_dim)
@@ -539,8 +546,7 @@ py::class_<Stats>(m, "Stats")
     .def_readwrite("max_bucket", &Stats::max_bucket)
     // Candidates whose policy score came out NaN or infinite. Non-zero means
     // the policy is producing meaningless orderings, not that the run failed --
-    // such scores are neutralized so selection stays deterministic. Kept out of
-    // the pickle tuple so existing serialized Stats still load.
+    // such scores are neutralized so selection stays deterministic.
     .def_readwrite("nonfinite_score_count", &Stats::nonfinite_score_count)
     .def("__repr__", [](const Stats& s) {
         return "Stats(total=" + std::to_string(s.total) +
@@ -548,7 +554,6 @@ py::class_<Stats>(m, "Stats")
                 ", nonzero=" + std::to_string(s.nonzero) +
                 ", accepted=" + std::to_string(s.accepted) +
                 ", accepted_tohpe=" + std::to_string(s.accepted_tohpe) +
-                ", accepted_tohpeprefix=" + std::to_string(s.accepted_tohpeprefix) +
                 ", accepted_todd=" + std::to_string(s.accepted_todd) +
                 ", mean_score=" + std::to_string(s.mean_score) + ", max_score=" + std::to_string(s.max_pool_score) +
                 ", max_basis=" + int_repr(s.max_basis) +
@@ -573,16 +578,19 @@ py::class_<Stats>(m, "Stats")
                 s.max_basis,
                 s.max_reduction,
                 s.max_bucket,
-                s.accepted_tohpeprefix
+                0, // legacy third source
+                s.nonfinite_score_count,
+                s.todd_screened,
+                s.todd_skipped
             );
         },
         [](py::tuple t) {
-            if (t.size() != 14 && t.size() != 15 && t.size() != 16 && t.size() != 17)
+            if (t.size() < 14 || (t.size() > 18 && t.size() != 20))
                 throw std::runtime_error("Invalid state!");
 
             Stats s;
             s.total = t[0].cast<decltype(s.total)>();
-            if (t.size() == 17 || t.size() == 16) {
+            if (t.size() >= 16) {
                 s.z_researched = t[1].cast<decltype(s.z_researched)>();
                 s.nonzero = t[2].cast<decltype(s.nonzero)>();
                 s.mean_mr = t[3].cast<decltype(s.mean_mr)>();
@@ -598,8 +606,12 @@ py::class_<Stats>(m, "Stats")
                 s.max_basis = t[13].cast<decltype(s.max_basis)>();
                 s.max_reduction = t[14].cast<decltype(s.max_reduction)>();
                 s.max_bucket = t[15].cast<decltype(s.max_bucket)>();
-                if (t.size() == 17)
-                    s.accepted_tohpeprefix = t[16].cast<decltype(s.accepted_tohpeprefix)>();
+                if (t.size() >= 18)
+                    s.nonfinite_score_count = t[17].cast<index_t>();
+                if (t.size() == 20) {
+                    s.todd_screened = t[18].cast<index_t>();
+                    s.todd_skipped = t[19].cast<index_t>();
+                }
             } else if (t.size() == 15 && py::isinstance<py::int_>(t[2])) {
                 s.z_researched = t[1].cast<decltype(s.z_researched)>();
                 s.nonzero = t[2].cast<decltype(s.nonzero)>();
@@ -654,6 +666,11 @@ py::class_<Stats>(m, "Stats")
         .def(py::init<>())
         .def_readwrite("chosen", &Result::chosen)
         .def_readwrite("states", &Result::states)
+        .def_readonly("neutral_actions", &Result::neutral_actions)
+        .def_readonly("neutral_states", &Result::neutral_states)
+        .def_readonly("neutral_trials", &Result::neutral_trials)
+        .def_readonly("neutral_revisits", &Result::neutral_revisits)
+        .def_readonly("neutral_z_researched", &Result::neutral_z_researched)
         .def_readwrite("stats", &Result::stats)
         .def_readwrite("seed", &Result::seed)
         .def("__repr__", [](const Result& r) {
@@ -740,7 +757,6 @@ py::class_<Stats>(m, "Stats")
                 f.pool_size = get("pool_size", 0.0f);
                 f.population_size = get("population_size", 0.0f);
                 f.pool_tohpe = get("pool_tohpe", 0.0f);
-                f.pool_prefix = get("pool_prefix", 0.0f);
                 f.pool_todd = get("pool_todd", 0.0f);
                 f.source = get("source", 0.0f);
                 f.bucket_id = get("bucket_id", 0.0f);
@@ -790,13 +806,24 @@ py::class_<Stats>(m, "Stats")
                     throw std::runtime_error("Invalid state for PolicyProgram");
                 const auto ops    = t[0].cast<std::vector<int>>();
                 const auto args   = t[1].cast<std::vector<int>>();
-                const auto consts = t[2].cast<std::vector<float>>();
+                auto consts = t[2].cast<std::vector<float>>();
+                if (ops.size() != args.size())
+                    throw std::runtime_error("Invalid instruction arrays for PolicyProgram");
                 std::vector<Instr> code;
                 code.reserve(ops.size());
-                for (std::size_t i = 0; i < ops.size(); ++i)
-                    code.push_back(
-                        Instr{static_cast<Op>(ops[i]), static_cast<std::uint16_t>(args[i])});
-                return PolicyProgram(std::move(code), consts, t[3].cast<std::size_t>(),
+                for (std::size_t i = 0; i < ops.size(); ++i) {
+                    Instr instr{static_cast<Op>(ops[i]), static_cast<std::uint16_t>(args[i])};
+                    // Disabled-source counts/fractions in archived GF programs were zero.
+                    if (instr.op == Op::LoadKnob && (instr.arg == static_cast<unsigned>(Knob::pool_prefix) ||
+                                                     instr.arg == static_cast<unsigned>(Knob::f_prefix))) {
+                        if (consts.size() > std::numeric_limits<std::uint16_t>::max())
+                            throw std::runtime_error("Too many constants in legacy PolicyProgram");
+                        instr = Instr{Op::LoadConst, static_cast<std::uint16_t>(consts.size())};
+                        consts.push_back(0);
+                    }
+                    code.push_back(instr);
+                }
+                return PolicyProgram(std::move(code), std::move(consts), t[3].cast<std::size_t>(),
                                      static_cast<PolicySite>(t[4].cast<int>()));
             }));
 
@@ -874,17 +901,34 @@ py::class_<Stats>(m, "Stats")
             }));
 
     py::class_<ActionPool>(m, "ActionPool")
-        .def(py::init([](Int final_size) { return ActionPool{final_size}; }), py::arg("final_size") = 16)
+        .def(py::init([](Int final_size, Int neutral_trials, Int neutral_pool) {
+            if (neutral_trials < 0) throw py::value_error("neutral_trials must be nonnegative");
+            if (neutral_pool < -1) throw py::value_error("neutral_pool must be -1 or nonnegative");
+            return ActionPool{final_size, neutral_trials, neutral_pool};
+        }), py::arg("final_size") = 16, py::arg("neutral_trials") = 0,
+            py::arg("neutral_pool") = -1)
+        .def_readwrite("neutral_pool", &ActionPool::neutral_pool)
+        .def_readwrite("neutral_trials", &ActionPool::neutral_trials)
         .def_readwrite("final_size", &ActionPool::final_size)
         .def("__repr__", [](const ActionPool& p) {
-            return "ActionPool(final_size=" + int_repr(p.final_size) + ")";
+            return "ActionPool(final_size=" + int_repr(p.final_size) + ", neutral_trials=" + int_repr(p.neutral_trials) +
+                   ", neutral_pool=" + int_repr(p.neutral_pool) + ")";
         })
         .def(py::pickle(
-            [](const ActionPool& p) { return py::make_tuple(p.final_size); },
+            [](const ActionPool& p) -> py::tuple {
+                if (!p.neutral_trials && p.neutral_pool == -1)
+                    return py::make_tuple(p.final_size);
+                return py::make_tuple(p.final_size, p.neutral_trials, p.neutral_pool);
+            },
             [](py::tuple t) {
-                if (t.size() != 1)
+                if (t.size() == 3)
+                    return ActionPool{t[0].cast<Int>(), t[1].cast<Int>(), t[2].cast<Int>()};
+                // The short-lived four-field format can be read if the removed option was unused.
+                if (t.size() == 4 && py::len(t[3]) == 0)
+                    return ActionPool{t[0].cast<Int>(), t[1].cast<Int>(), t[2].cast<Int>()};
+                if (t.size() != 1 && t.size() != 2)
                     throw std::runtime_error("Invalid state for ActionPool");
-                return ActionPool{t[0].cast<Int>()};
+                return ActionPool{t[0].cast<Int>(), t.size() == 2 ? t[1].cast<Int>() : 0};
             }));
 
     py::class_<SamplingBudget>(m, "SamplingBudget")
@@ -957,7 +1001,7 @@ py::class_<Stats>(m, "Stats")
 
     py::class_<TohpeSearch>(m, "TohpeSearch")
         .def(py::init([](SamplingBudget sampling, SourcePool pool, Int z_choices, Int target_min_red,
-                         Int target_max_red) {
+                         Int target_max_red, bool randomize_ties) {
                  if (target_min_red <= 0)
                      throw py::value_error(
                          "TohpeSearch.target_min_red must be > 0: a zero reduction is not a usable "
@@ -966,11 +1010,12 @@ py::class_<Stats>(m, "Stats")
                      throw py::value_error(
                          "TohpeSearch.target_max_red must be >= target_min_red; got [" +
                          int_repr(target_min_red) + ", " + int_repr(target_max_red) + "]");
-                 return TohpeSearch{std::move(sampling), pool, z_choices, target_min_red, target_max_red};
+                 return TohpeSearch{std::move(sampling), pool, z_choices, target_min_red, target_max_red, randomize_ties};
              }),
              py::arg("sampling") = SamplingBudget(), py::arg("pool") = SourcePool{2, 0},
              py::arg("z_choices") = 8, py::arg("target_min_red") = 1,
-             py::arg("target_max_red") = std::numeric_limits<Int>::max())
+             py::arg("target_max_red") = std::numeric_limits<Int>::max(), py::arg("randomize_ties") = false)
+        .def_readwrite("randomize_ties", &TohpeSearch::randomize_ties)
         .def_readwrite("sampling", &TohpeSearch::sampling)
         .def_readwrite("pool", &TohpeSearch::pool)
         .def_readwrite("z_choices", &TohpeSearch::z_choices)
@@ -984,57 +1029,56 @@ py::class_<Stats>(m, "Stats")
                          : int_repr(s.target_min_red) + ".." + int_repr(s.target_max_red);
                  return "TohpeSearch(sampling=" + sampling_budget_repr(s.sampling) + ", pool=" +
                         source_pool_repr(s.pool) + ", z_choices=" + int_repr(s.z_choices) +
-                        ", target_red=" + band + ")";
+                        ", target_red=" + band + ", randomize_ties=" + (s.randomize_ties ? "True)" : "False)");
              })
         .def(py::pickle(
-            [](const TohpeSearch& s) {
-                return py::make_tuple(s.sampling, s.pool, s.z_choices, s.target_min_red, s.target_max_red);
+            [](const TohpeSearch& s) -> py::tuple {
+                if (!s.randomize_ties)
+                    return py::make_tuple(s.sampling, s.pool, s.z_choices, s.target_min_red, s.target_max_red);
+                return py::make_tuple(s.sampling, s.pool, s.z_choices, s.target_min_red, s.target_max_red, s.randomize_ties);
             },
             [](py::tuple t) {
                 // Older pickles predate the reduction band; they load with the
                 // unbounded default, which reproduces their original ordering.
-                if (t.size() != 3 && t.size() != 5)
+                if (t.size() != 3 && t.size() != 5 && t.size() != 6)
                     throw std::runtime_error("Invalid state for TohpeSearch");
                 TohpeSearch s{t[0].cast<SamplingBudget>(), t[1].cast<SourcePool>(), t[2].cast<Int>()};
-                if (t.size() == 5) {
+                if (t.size() == 6) s.randomize_ties = t[5].cast<bool>();
+                if (t.size() >= 5) {
                     s.target_min_red = t[3].cast<Int>();
                     s.target_max_red = t[4].cast<Int>();
                 }
                 return s;
             }));
 
-    py::class_<TohpePrefixSearch>(m, "TohpePrefixSearch")
-        .def(py::init([](SamplingBudget sampling, SourcePool pool, Int actions_per_bucket, ZBucketSearch buckets) {
-                 return TohpePrefixSearch{std::move(sampling), pool, actions_per_bucket, buckets};
-             }),
+    py::class_<LegacyPrefixSearch>(m, "TohpePrefixSearch")
+        .def(py::init<SamplingBudget, SourcePool, Int, ZBucketSearch>(),
              py::arg("sampling") = SamplingBudget(), py::arg("pool") = SourcePool{0, 0},
              py::arg("actions_per_bucket") = 4, py::arg("buckets") = ZBucketSearch())
-        .def_readwrite("sampling", &TohpePrefixSearch::sampling)
-        .def_readwrite("pool", &TohpePrefixSearch::pool)
-        .def_readwrite("actions_per_bucket", &TohpePrefixSearch::actions_per_bucket)
-        .def_readwrite("buckets", &TohpePrefixSearch::buckets)
-        .def("__repr__", [](const TohpePrefixSearch& s) {
-            return "TohpePrefixSearch(sampling=" + sampling_budget_repr(s.sampling) + ", pool=" +
-                   source_pool_repr(s.pool) + ", actions_per_bucket=" + int_repr(s.actions_per_bucket) +
-                   ", buckets=ZBucketSearch(...))";
-        })
+        .def_readonly("pool", &LegacyPrefixSearch::pool)
+        .def_readonly("sampling", &LegacyPrefixSearch::sampling)
+        .def_readonly("actions_per_bucket", &LegacyPrefixSearch::actions_per_bucket)
+        .def_readonly("buckets", &LegacyPrefixSearch::buckets)
         .def(py::pickle(
-            [](const TohpePrefixSearch& s) {
+            [](const LegacyPrefixSearch& s) {
                 return py::make_tuple(s.sampling, s.pool, s.actions_per_bucket, s.buckets);
             },
             [](py::tuple t) {
                 if (t.size() != 4)
-                    throw std::runtime_error("Invalid state for TohpePrefixSearch");
-                return TohpePrefixSearch{t[0].cast<SamplingBudget>(), t[1].cast<SourcePool>(), t[2].cast<Int>(),
-                                      t[3].cast<ZBucketSearch>()};
+                    throw std::runtime_error("Invalid legacy source");
+                return LegacyPrefixSearch{t[0].cast<SamplingBudget>(), t[1].cast<SourcePool>(),
+                                          t[2].cast<Int>(), t[3].cast<ZBucketSearch>()};
             }));
 
     py::class_<ToddSearch>(m, "ToddSearch")
-        .def(py::init([](SamplingBudget sampling, SourcePool pool, Int actions_per_bucket, ZBucketSearch buckets) {
-                 return ToddSearch{std::move(sampling), pool, actions_per_bucket, buckets};
+        .def(py::init([](SamplingBudget sampling, SourcePool pool, Int actions_per_bucket,
+                         ZBucketSearch buckets, bool skip_tohpe_only) {
+                 return ToddSearch{std::move(sampling), pool, actions_per_bucket, buckets, skip_tohpe_only};
              }),
              py::arg("sampling") = SamplingBudget(), py::arg("pool") = SourcePool{16, 0},
-             py::arg("actions_per_bucket") = 4, py::arg("buckets") = ZBucketSearch())
+             py::arg("actions_per_bucket") = 4, py::arg("buckets") = ZBucketSearch(),
+             py::arg("skip_tohpe_only") = false)
+        .def_readwrite("skip_tohpe_only", &ToddSearch::skip_tohpe_only)
         .def_readwrite("sampling", &ToddSearch::sampling)
         .def_readwrite("pool", &ToddSearch::pool)
         .def_readwrite("actions_per_bucket", &ToddSearch::actions_per_bucket)
@@ -1042,65 +1086,69 @@ py::class_<Stats>(m, "Stats")
         .def("__repr__", [](const ToddSearch& s) {
             return "ToddSearch(sampling=" + sampling_budget_repr(s.sampling) + ", pool=" +
                    source_pool_repr(s.pool) + ", actions_per_bucket=" +
-                   int_repr(s.actions_per_bucket) + ", buckets=ZBucketSearch(...))";
+                   int_repr(s.actions_per_bucket) + ", buckets=ZBucketSearch(...), skip_tohpe_only=" +
+                   (s.skip_tohpe_only ? "True)" : "False)");
         })
         .def(py::pickle(
-            [](const ToddSearch& s) { return py::make_tuple(s.sampling, s.pool, s.actions_per_bucket, s.buckets); },
+            [](const ToddSearch& s) -> py::tuple {
+                if (!s.skip_tohpe_only)
+                    return py::make_tuple(s.sampling, s.pool, s.actions_per_bucket, s.buckets);
+                return py::make_tuple(s.sampling, s.pool, s.actions_per_bucket, s.buckets, true);
+            },
             [](py::tuple t) {
                 if (t.size() != 4 && t.size() != 5)
                     throw std::runtime_error("Invalid state for ToddSearch");
                 return ToddSearch{t[0].cast<SamplingBudget>(), t[1].cast<SourcePool>(), t[2].cast<Int>(),
-                                  t[3].cast<ZBucketSearch>()};
+                                  t[3].cast<ZBucketSearch>(),
+                                  // Legacy fifth fields held a sampling budget.
+                                  t.size() == 5 && py::isinstance<py::bool_>(t[4]) && t[4].cast<bool>()};
             }));
 
     py::class_<PolicyConfig>(m, "PolicyConfig")
         .def(py::init([](PolicyScores scores, ActionSelection selection, ActionPool pool, TohpeSearch tohpe,
-                         ToddSearch todd, TohpePrefixSearch tohpeprefix) {
-                 return PolicyConfig{std::move(scores), std::move(selection), pool, std::move(tohpe),
-                                     std::move(todd), std::move(tohpeprefix)};
+                         ToddSearch todd, const LegacyPrefixSearch* tohpeprefix) {
+                 if (tohpeprefix) check_legacy_source(*tohpeprefix);
+                 return PolicyConfig{std::move(scores), std::move(selection), std::move(pool), std::move(tohpe),
+                                     std::move(todd)};
              }),
              py::arg("scores") = PolicyScores(), py::arg("selection") = ActionSelection(),
              py::arg("pool") = ActionPool(), py::arg("tohpe") = TohpeSearch(), py::arg("todd") = ToddSearch(),
-             py::arg("tohpeprefix") = TohpePrefixSearch())
+             py::arg("tohpeprefix") = nullptr)
         .def_readwrite("scores", &PolicyConfig::scores)
         .def_readwrite("selection", &PolicyConfig::selection)
         .def_readwrite("pool", &PolicyConfig::pool)
         .def_readwrite("tohpe", &PolicyConfig::tohpe)
         .def_readwrite("todd", &PolicyConfig::todd)
-        .def_readwrite("tohpeprefix", &PolicyConfig::tohpeprefix)
         .def("__repr__", [](const PolicyConfig& c) {
             return "PolicyConfig(selection=ActionSelection(count=" + int_repr(c.selection.count) +
                    ", mode='" + c.selection.mode + "'), pool=ActionPool(final_size=" +
                    int_repr(c.pool.final_size) + "), tohpe=" + source_pool_repr(c.tohpe.pool) +
-                   ", todd=" + source_pool_repr(c.todd.pool) +
-                   ", tohpeprefix=" + source_pool_repr(c.tohpeprefix.pool) + ")";
+                   ", todd=" + source_pool_repr(c.todd.pool) + ")";
         })
         .def(py::pickle(
             [](const PolicyConfig& c) {
-                return py::make_tuple(c.scores, c.selection, c.pool, c.tohpe, c.todd, c.tohpeprefix);
+                return py::make_tuple(c.scores, c.selection, c.pool, c.tohpe, c.todd);
             },
             [](py::tuple t) {
                 if (t.size() != 5 && t.size() != 6)
                     throw std::runtime_error("Invalid state for PolicyConfig");
+                if (t.size() == 6) check_legacy_source(t[5].cast<LegacyPrefixSearch>());
                 return PolicyConfig{t[0].cast<PolicyScores>(), t[1].cast<ActionSelection>(),
                                     t[2].cast<ActionPool>(), t[3].cast<TohpeSearch>(),
-                                    t[4].cast<ToddSearch>(),
-                                    t.size() == 6 ? t[5].cast<TohpePrefixSearch>() : TohpePrefixSearch{}};
+                                    t[4].cast<ToddSearch>()};
             }));
 
     m.def(
         "policy_iteration",
         [](Matrix cur_mat, PolicyConfig pcfg, index_t seed, index_t add_seed, int tohpe_mode) {
-            const bool build_full_todd =
-                std::max(pcfg.tohpeprefix.pool.keep, static_cast<Int>(0)) > 0 ||
-                std::max(pcfg.tohpeprefix.pool.reserve, static_cast<Int>(0)) > 0 ||
-                std::max(pcfg.todd.pool.keep, static_cast<Int>(0)) > 0 ||
-                std::max(pcfg.todd.pool.reserve, static_cast<Int>(0)) > 0;
+            const bool build_full_todd = pcfg.todd.enabled();
             if (tohpe_mode < 0) {
                 tohpe_mode = default_tohpe_mode(pcfg, cur_mat.rows());
             }
-            auto data = std::make_shared<MatrixWithData>(std::move(cur_mat), build_full_todd, tohpe_mode);
-            return policy_iteration_impl(data, pcfg, seed, add_seed);
+            auto data = build_full_todd && tohpe_mode == 0 && pcfg.todd.pool.keep > 0
+                            ? MatrixWithData::for_full_todd(cur_mat)
+                            : std::make_shared<MatrixWithData>(std::move(cur_mat), build_full_todd, tohpe_mode);
+            return policy_iteration_impl(data, std::move(pcfg), seed, add_seed);
         },
         py::arg("cur_mat"), py::arg("policy_cfg") = PolicyConfig{}, py::arg("seed") = 21, py::arg("add_seed") = 0,
         py::arg("tohpe_mode") = -1,
@@ -1108,14 +1156,15 @@ py::class_<Stats>(m, "Stats")
     m.def(
         "policy_iteration",
         [](std::shared_ptr<MatrixWithData> data, PolicyConfig pcfg, index_t seed, index_t add_seed, int tohpe_mode) {
+            if (!data) throw std::invalid_argument("data is null");
             if (tohpe_mode < 0) {
                 tohpe_mode = default_tohpe_mode(pcfg, data->P().rows());
             }
             if (tohpe_mode >= 0 && tohpe_mode != data->lazy_mode()) {
                 data = std::make_shared<MatrixWithData>(
-                    Matrix(data->P()), data->full_todd_ready(), tohpe_mode);
+                    Matrix(data->P()), data->can_build_full_todd(), tohpe_mode);
             }
-            return policy_iteration_impl(data, pcfg, seed, add_seed);
+            return policy_iteration_impl(data, std::move(pcfg), seed, add_seed);
         },
         py::arg("data"), py::arg("policy_cfg") = PolicyConfig{}, py::arg("seed") = 21, py::arg("add_seed") = 0,
         py::arg("tohpe_mode") = -1,

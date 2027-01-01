@@ -3,11 +3,7 @@ pybind11_add_module(pyvartodd MODULE
     "${CMAKE_CURRENT_SOURCE_DIR}/todd_wrapper.cpp"
 )
 
-target_link_libraries(pyvartodd
-    PRIVATE
-        vartodd
-        cnpy++
-)
+target_link_libraries(pyvartodd PRIVATE vartodd)
 
 set_target_properties(pyvartodd PROPERTIES
     DEBUG_POSTFIX "${CMAKE_DEBUG_POSTFIX}${PYTHON_MODULE_DEBUG_POSTFIX}"

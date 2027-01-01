@@ -8,7 +8,7 @@
 #include <array>
 #include <cmath>
 #include <compare>
-#include <filesystem>
+#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -40,14 +40,125 @@ void require_same_entries(const std::vector<SumEntry>& actual, const std::vector
         require(same_entry(actual[i], expected[i]), message);
 }
 
-std::filesystem::path data_path(const char* relative) {
-    return std::filesystem::path(VARTODD_TEST_DATA_DIR) / relative;
+// --- policy program builders -------------------------------------------------
+//
+// The scoring structs these checks used were replaced by compiled expression
+// programs. These helpers assemble the equivalent programs so the checks keep
+// asserting the same numbers against the same inputs.
+
+// sum_i w[i] * feature_i, over the canonical feature order.
+PolicyProgram linear_program(const std::vector<float>& weights,
+                             PolicySite                site = PolicySite::ExplorationPool) {
+    static constexpr Knob k_features[] = {Knob::red, Knob::ndim,  Knob::bucket,
+                                          Knob::nyw,  Knob::nzw,   Knob::ntohpe};
+    std::vector<Instr>    code;
+    bool                  first = true;
+    for (std::uint16_t i = 0; i < weights.size(); ++i) {
+        if (weights[i] == 0.0f)
+            continue; // a zero weight contributes no term, as in the old sum
+        code.push_back(Instr{Op::LoadKnob, static_cast<std::uint16_t>(k_features[i])});
+        code.push_back(Instr{Op::LoadConst, i});
+        code.push_back(Instr{Op::Mul, 0});
+        if (!first)
+            code.push_back(Instr{Op::Add, 0});
+        first = false;
+    }
+    if (code.empty()) { // all-zero weights: a constant zero score
+        code.push_back(Instr{Op::LoadConst, 0});
+    }
+    return PolicyProgram(std::move(code), weights, 0, site);
 }
 
-std::filesystem::path tmp_path(const char* filename) {
-    auto dir = std::filesystem::path(VARTODD_TEST_TMP_DIR);
-    std::filesystem::create_directories(dir);
-    return dir / filename;
+// sum_i w[i] * |feature_i - c[i]| ** pow, with the first center scaled by
+// Centers are expressed directly in the raw feature units.
+PolicyProgram polynom_program(const std::vector<float>& weights, const std::vector<float>& centers, float pow,
+                              PolicySite site = PolicySite::ExplorationPool) {
+    static constexpr Knob k_features[] = {Knob::red, Knob::ndim,  Knob::bucket,
+                                          Knob::nyw,  Knob::nzw,   Knob::ntohpe};
+    std::vector<float>    consts       = weights;
+    consts.insert(consts.end(), centers.begin(), centers.end());
+    const auto center_index = static_cast<std::uint16_t>(weights.size());
+    consts.push_back(2.0f);
+    const auto two_index = static_cast<std::uint16_t>(consts.size() - 1);
+    consts.push_back(pow);
+    const auto pow_index = static_cast<std::uint16_t>(consts.size() - 1);
+
+    std::vector<Instr> code;
+    bool               first = true;
+    const std::size_t  n     = std::min(weights.size(), centers.size());
+    for (std::uint16_t i = 0; i < n; ++i) {
+        if (weights[i] == 0.0f)
+            continue;
+        const auto center_slot = static_cast<std::uint16_t>(center_index + i);
+        // |feature - center|
+        code.push_back(Instr{Op::LoadKnob, static_cast<std::uint16_t>(k_features[i])});
+        code.push_back(Instr{Op::LoadConst, center_slot});
+        code.push_back(Instr{Op::Sub, 0});
+        code.push_back(Instr{Op::Abs, 0});
+        code.push_back(Instr{Op::LoadConst, pow_index});
+        code.push_back(Instr{Op::Pow, 0});
+        code.push_back(Instr{Op::LoadConst, i});
+        code.push_back(Instr{Op::Mul, 0});
+        if (!first)
+            code.push_back(Instr{Op::Add, 0});
+        first = false;
+    }
+    if (code.empty())
+        code.push_back(Instr{Op::LoadConst, 0});
+    return PolicyProgram(std::move(code), consts, 0, site);
+}
+
+// A PolicyScores holding the given exploration program and a reduction-greedy
+// finalization, matching what the old default-constructed scores did.
+PolicyScores scores_with_exploration(PolicyProgram exploration) {
+    return PolicyScores{std::move(exploration), linear_program({1.0f}, PolicySite::Finalization), {}};
+}
+
+// Evaluates a program the way the engine does for one candidate.
+float score_candidate(const PolicyProgram& program, const Candidate& cand, float bn, float dn, float wvwn) {
+    KnobFrame frame{};
+    (void)bn;
+    frame.dn   = dn;
+    frame.wvwn = wvwn;
+    PolicyScorer scorer{&program, {}, &frame};
+    return scorer.evaluate(cand);
+}
+
+float score_features(const PolicyProgram& program, Int reduction, Int basis_dim, Int bucket_size, Int vec_weight,
+                     Int z_weight, Int z_size, float bn, float dn, float wvwn) {
+    Candidate cand;
+    cand.reduction   = reduction;
+    cand.basis_dim   = basis_dim;
+    cand.bucket_size = bucket_size;
+    cand.vec_weight  = vec_weight;
+    cand.z_weight    = z_weight;
+    cand.z_size      = z_size;
+    return score_candidate(program, cand, bn, dn, wvwn);
+}
+
+// Distinct nonzero rows with enough dependencies to exercise both sources,
+// including multiple raw TOHPE actions that reach the same successor.
+Matrix policy_fixture() {
+    Matrix input(40, 7);
+    for (index_t i = 0; i < input.rows(); ++i) {
+        const auto word = 3 * (i + 1);
+        for (index_t j = 0; j < input.cols(); ++j)
+            if ((word >> j) & 1) input[i].set(j);
+    }
+    return input;
+}
+
+Matrix matrix_from_words(std::initializer_list<std::uint64_t> words, index_t cols) {
+    Matrix  out(static_cast<index_t>(words.size()), cols);
+    index_t row = 0;
+    for (const std::uint64_t word : words) {
+        for (index_t bit = 0; bit < cols; ++bit) {
+            if ((word >> bit) & 1ULL)
+                out[row].set(bit);
+        }
+        ++row;
+    }
+    return out;
 }
 
 void check_row_views() {
@@ -73,12 +184,8 @@ void check_row_views() {
 }
 
 void check_matrix_basics() {
-    Matrix loaded = Matrix::from_npy(data_path("init_npy/other/adder_8.qc.matrix.npy").string());
-    require(loaded.rows() == 173 && loaded.cols() == 61, "adder_8 fixture shape changed");
-
-    const auto roundtrip = tmp_path("core_regression_roundtrip.npy");
-    loaded.save_npy(roundtrip.string());
-    require(Matrix::from_npy(roundtrip.string()) == loaded, "Matrix npy roundtrip failed");
+    const Matrix input = policy_fixture();
+    require(input.transpose().transpose() == input, "matrix transpose roundtrip failed");
 
     Matrix zero_width = Matrix::zeros(3, 0);
     require(zero_width.transpose().rows() == 0 && zero_width.transpose().cols() == 3,
@@ -138,7 +245,7 @@ void check_canonical_parity_matrix() {
 }
 
 void check_todd_index_basics() {
-    Matrix    loaded = Matrix::from_npy(data_path("init_npy/other/adder_8.qc.matrix.npy").string());
+    const Matrix loaded = policy_fixture();
     ToddIndex index(loaded);
 
     require(index.rows() == loaded.rows() && index.cols() == loaded.cols(), "ToddIndex shape mismatch");
@@ -249,17 +356,31 @@ void require_top_count_set(const std::vector<CountWSScore>& actual,
 void check_bucket_lengths() {
     detail::BucketLengths lengths;
 
-    lengths.assign({0, 1, 9, 255}, 255);
-    require(lengths.count_bytes() == 1, "byte bucket lengths not selected");
-    require(lengths.get(3) == 255, "byte bucket length changed");
+    for (const std::uint32_t size : {255u, 256u, 65535u, 65536u, 2u, 1u}) {
+        std::vector<detail::DuplicateBucket> groups;
+        if (size > 1)
+            groups.push_back({1, 0, size - 1});
+        lengths.assign(3, size, groups);
+        require(lengths.count_bytes() == (size < 256 ? 1u : size < 65536 ? 2u : 4u),
+                "incorrect bucket length width");
+        require(lengths.get(0) == 1 && lengths.get(1) == size && lengths.get(2) == 1 && lengths.get(3) == 0,
+                "stale or truncated compact bucket length");
+    }
+    lengths.assign(0, 0, {});
+    require(lengths.size() == 0 && lengths.get(0) == 0, "empty bucket lengths retained old values");
 
-    lengths.assign({0, 256, 65535}, 65535);
-    require(lengths.count_bytes() == 2, "16-bit bucket lengths not selected");
-    require(lengths.get(1) == 256, "16-bit bucket length changed");
-
-    lengths.assign({0, 65536}, 65536);
-    require(lengths.count_bytes() == 4, "32-bit bucket lengths not selected");
-    require(lengths.get(1) == 65536, "32-bit bucket length changed");
+    // A large table with a 32-bit bucket, two smaller groups and a singleton.
+    // Each zero pairs with both nonzero rows, which also occur as singles.
+    Matrix mixed(606, 96);
+    mixed[604].set(0);
+    mixed[605].set(95);
+    ToddIndex index(mixed);
+    const auto zeros = 604u * 605u / 2u;
+    require(index.buckets_num() == 4 && index.bucket_length_bytes() == 4 && index.max_bucket() == zeros,
+            "large duplicate group selected the wrong bucket width or maximum");
+    require(index.bucket_size(0) == zeros && index.bucket_size(1) == 605 && index.bucket_size(2) == 605 &&
+                index.bucket_size(3) == 1 && index.pair_bucket_id(604, 605) == 3,
+            "duplicate groups and singleton lengths disagree with the matrix");
 }
 
 void check_packed_count_storage() {
@@ -345,6 +466,33 @@ void check_packed_count_storage() {
             "wide counter lost its boundary value");
 }
 
+void check_worker_workspace() {
+    const Matrix input = policy_fixture();
+    const auto held = MatrixWithData::for_full_todd(input);
+    const auto original = held->index().buckets_num();
+    Matrix repeated(5, 70);
+    for (index_t i = 0; i < repeated.rows(); ++i)
+        repeated[i].set(69);
+    for (const auto& m : {repeated, input, Matrix(0, 0), input, repeated}) {
+        auto reused = MatrixWithData::for_full_todd(m);
+        MatrixWithData fresh(m, true);
+        require(reused->full_todd_ready() && reused->tohpe_basis() == fresh.tohpe_basis(),
+                "combined elimination changed TOHPE basis");
+        const auto& a = reused->full_todd();
+        const auto& b = fresh.full_todd();
+        require(a.LY_nonpivot == b.LY_nonpivot && a.offset == b.offset &&
+                    a.pivot_row_of_col == b.pivot_row_of_col && a.nonpivot_index == b.nonpivot_index &&
+                    a.nonpiv_cols == b.nonpiv_cols, "stale full TODD data");
+        const auto& idx = reused->index();
+        require(idx.has_canonical_rows() == fresh.index().has_canonical_rows() &&
+                    idx.buckets_num() == fresh.index().buckets_num(), "stale bucket metadata");
+        for (index_t i = 0; i < idx.buckets_num(); ++i)
+            require(idx.bucket_size(i) == fresh.index().bucket_size(i) && idx.key_of(i) == fresh.index().key_of(i),
+                    "stale bucket contents");
+        require(held->P() == input && held->index().buckets_num() == original, "live index overwritten");
+    }
+}
+
 void check_count_selection_tie_order() {
     detail::PackedCountStorage<std::uint8_t, std::uint16_t> ws;
     ws.reset(8, 8, false);
@@ -358,18 +506,30 @@ void check_count_selection_tie_order() {
             "equal-count Z choices must use ascending bucket ID");
 }
 
-void check_top_bucket_tie_order() {
-    Matrix P(6, 3);
-    P[2].set(0);
-    P[3].set(0);
-    P[4].set(1);
-    P[5].set(1);
-
-    ToddIndex index(P);
-    const auto& top = index.top_sum_bucket_id_sizes_scratch(3);
-    require(top.size() == 3, "top bucket selection lost a bucket");
-    require(top[0].first == 1 && top[1].first == 2 && top[2].first == 0,
-            "equal-size Todd buckets must use ascending ID");
+void check_bucket_order() {
+    const auto input = policy_fixture();
+    ToddIndex index(input);
+    std::vector<ToddIndex::BucketIdSize> reference;
+    for (std::uint32_t id = 0; id < index.buckets_num(); ++id)
+        reference.emplace_back(id, index.bucket_size(id));
+    std::ranges::sort(reference, [](auto a, auto b) {
+        return a.second != b.second ? a.second > b.second : a.first < b.first;
+    });
+    const auto draw = [&](float temp, float fraction, index_t seed) {
+        PyRNG rng(seed);
+        ToddIndex::BucketOrder order(index, temp, fraction, rng);
+        std::vector<ToddIndex::BucketIdSize> result;
+        for (std::size_t i = 0; i < reference.size(); ++i)
+            result.push_back(order.next());
+        return result;
+    };
+    require(draw(0, 0, 1) == reference, "deterministic traversal must preserve size/ID order");
+    for (auto [temp, fraction] : {std::pair{0.0f, 1.0f}, {0.3f, 0.0f}, {0.001f, 0.25f}}) {
+        auto result = draw(temp, fraction, 37);
+        require(result == draw(temp, fraction, 37), "bucket order must replay");
+        require(result != draw(temp, fraction, 38), "bucket seed has no effect");
+        require(std::ranges::is_permutation(result, reference), "bucket sampler skipped or repeated a bucket");
+    }
 }
 
 void check_portable_random_and_seed_contract() {
@@ -427,6 +587,103 @@ void check_candidate_tie_order() {
     require(candidate_tie_preferred(lower_z, higher_z), "candidate ties must prefer canonical Z order");
 }
 
+void check_exploration_score_feature_contract() {
+    Candidate cand;
+    cand.reduction   = 6;
+    cand.basis_dim   = 3;
+    cand.bucket_size = 4;
+    cand.vec_weight  = 5;
+    cand.z_weight    = 2;
+    cand.z_size      = 8;
+
+    // The knob normalization these constants pin is the contract; only the
+    // mechanism that evaluates it changed.
+    const PolicyProgram score = linear_program({2.0f, -1.0f, 0.5f, 3.0f, -4.0f});
+
+    const float direct = score_features(score, 6, 3, 4, 5, 2, 8, 10.0f, 12.0f, 20.0f);
+    require(std::abs(direct - 13.5f) < 1e-7f, "exploration raw feature scoring changed");
+
+    ExplorationScorer scorer;
+    KnobFrame         frame{};
+    frame.dn      = 12.0f;
+    frame.wvwn    = 20.0f;
+    scorer.program = &score;
+    scorer.frame   = &frame;
+    const auto [pooled, unused] = scorer(cand);
+    (void)unused;
+    require(std::abs(direct - pooled) < 1e-7f && std::abs(direct - cand.pool_score) < 1e-7f,
+            "exploration feature scoring diverged from candidate scoring");
+
+    // Centers are expressed in exact rank-reduction counts.
+    const PolicyProgram raw_reduction_center =
+        polynom_program({-4.0f, 0.0f, 0.0f, 0.0f, 0.0f}, {0.8f, 0.0f, 0.0f, 0.0f, 0.0f}, 1.0f);
+    const float raw_center_score = score_features(raw_reduction_center, 16, 0, 0, 0, 0, 1, 10.0f, 1.0f, 1.0f);
+    require(std::abs(raw_center_score - (-60.8f)) < 1e-6f,
+            "polynomial reduction center must be subtracted in raw units");
+
+    Candidate final_candidate;
+    final_candidate.reduction = 16;
+    final_candidate.z_size    = 1;
+    const PolicyProgram raw_final_center =
+        polynom_program({-4.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}, {0.8f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}, 1.0f,
+                        PolicySite::Finalization);
+    const float raw_final_score = score_candidate(raw_final_center, final_candidate, 10.0f, 1.0f, 1.0f);
+    require(std::abs(raw_final_score - (-60.8f)) < 1e-6f,
+            "final polynomial reduction center must be subtracted in raw units");
+}
+
+void check_tohpe_reduction_target_band() {
+    // The first seven rows form a dependency. Translating by 8 and 16
+    // overlaps two and three rows respectively, giving different reductions.
+    const Matrix P = matrix_from_words({1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 18}, 5);
+    auto         data = std::make_shared<MatrixWithData>(P, false);
+    require(data->tohpe_basis().rows() > 0, "target band fixture has an empty TOHPE basis");
+    const Row      y(data->tohpe_basis()[0]);
+    TohpeGenerator generator(data);
+
+    // Unbounded: the original reduction-descending order.
+    std::vector<TohpeZInfo> unbounded;
+    generator.best_z_n_details_into(y, 32, unbounded);
+    require(!unbounded.empty(), "target band fixture produced no z candidates");
+    for (std::size_t i = 1; i < unbounded.size(); ++i)
+        require(unbounded[i - 1].reduction >= unbounded[i].reduction,
+                "unbounded target must rank z by descending reduction");
+
+    const index_t best = unbounded.front().reduction;
+    index_t       smallest = best;
+    for (const auto& info : unbounded)
+        smallest = std::min(smallest, info.reduction);
+
+    require(smallest < best, "target band fixture needs multiple reductions");
+    {
+        // Targeting the smallest reduction present must pull it to the front,
+        // ahead of the larger ones the default order would have preferred.
+        std::vector<TohpeZInfo> banded;
+        generator.best_z_n_details_into(y, 32, banded, TohpeRedTarget{smallest, smallest});
+        require(!banded.empty(), "banded target produced no z candidates");
+        require(banded.front().reduction == smallest,
+                "a target band must rank its own reduction ahead of a larger one");
+    }
+
+    // Outside the band the nearest reduction wins, so a band strictly above
+    // every candidate falls back to the largest available.
+    std::vector<TohpeZInfo> above;
+    generator.best_z_n_details_into(y, 32, above, TohpeRedTarget{best + 10, best + 10});
+    require(!above.empty() && above.front().reduction == best,
+            "an unreachable band must fall back to the closest reduction");
+
+    // An unbounded band must reproduce the default ordering exactly, so the
+    // feature costs nothing when unused.
+    std::vector<TohpeZInfo> explicit_unbounded;
+    generator.best_z_n_details_into(y, 32, explicit_unbounded, TohpeRedTarget{});
+    require(explicit_unbounded.size() == unbounded.size(),
+            "an unbounded band changed the candidate count");
+    for (std::size_t i = 0; i < unbounded.size(); ++i)
+        require(explicit_unbounded[i].bucket_id == unbounded[i].bucket_id &&
+                    explicit_unbounded[i].reduction == unbounded[i].reduction,
+                "an unbounded band changed the default z order");
+}
+
 void check_policy_iteration_smoke() {
     Matrix P(4, 3);
     P[0].set(0);
@@ -440,8 +697,6 @@ void check_policy_iteration_smoke() {
     cfg.selection.count          = 1;
     cfg.pool.final_size          = 4;
     cfg.tohpe = TohpeSearch{SamplingBudget{}, SourcePool{0, 0}, 1};
-    cfg.tohpeprefix = TohpePrefixSearch{SamplingBudget{8, 8, 0, 2}, SourcePool{4, 0}, 2,
-                                          ZBucketSearch{1, 8, 0.0f, 0.0f, 8}};
     cfg.todd = ToddSearch{SamplingBudget{8, 8, 0, 2}, SourcePool{4, 0}, 2,
                            ZBucketSearch{1, 8, 0.0f, 0.0f, 8}};
 
@@ -450,16 +705,14 @@ void check_policy_iteration_smoke() {
     require(result.chosen[0].reduction > 0, "policy iteration should find a reducing candidate");
     require(result.states[0].rows() == 2 && result.states[0].cols() == 3, "policy iteration state shape mismatch");
     require(result.stats.accepted_tohpe == 0, "disabled TOHPE source should not emit candidates");
-    require(result.stats.accepted_tohpeprefix > 0,
-            "policy iteration should count accepted TOHPEprefix candidates");
     require(result.stats.accepted_todd > 0, "policy iteration should count accepted Todd candidates");
-    require(result.stats.accepted == result.stats.accepted_tohpe + result.stats.accepted_tohpeprefix +
+    require(result.stats.accepted == result.stats.accepted_tohpe +
                                        result.stats.accepted_todd,
-            "accepted total should match all three sources");
+            "accepted total should match both sources");
     require(result.stats.accepted == result.stats.nonzero, "accepted total should match nonzero candidate count");
-    require(result.chosen[0].pool_tohpe_size + result.chosen[0].pool_tohpeprefix_size +
+    require(result.chosen[0].pool_tohpe_size +
                 result.chosen[0].pool_todd_size == result.chosen[0].pool_size,
-            "final pool composition should contain all three sources");
+            "final pool composition should contain both sources");
 }
 
 void check_policy_iteration_repeatability() {
@@ -476,8 +729,6 @@ void check_policy_iteration_repeatability() {
     cfg.selection.temperature = 0.2f;
     cfg.pool.final_size = 4;
     cfg.tohpe = TohpeSearch{SamplingBudget{8, 8, 4, 2}, SourcePool{4, 0}, 2};
-    cfg.tohpeprefix = TohpePrefixSearch{SamplingBudget{8, 8, 4, 2}, SourcePool{4, 0}, 2,
-                                         ZBucketSearch{1, 8, 0.0f, 0.0f, 8}};
     cfg.todd = ToddSearch{SamplingBudget{8, 8, 4, 2}, SourcePool{4, 0}, 2,
                           ZBucketSearch{1, 8, 0.0f, 0.0f, 8}};
 
@@ -507,12 +758,9 @@ void check_policy_iteration_merges_equivalent_parity_states() {
 
     PolicyConfig cfg;
     cfg.selection = ActionSelection{16, "best", 0.0f};
-    cfg.pool = ActionPool{16};
-    cfg.tohpe = TohpeSearch{SamplingBudget{k_all_one_hot_samples, 32, 64, 3}, SourcePool{16, 0}, 8};
-    cfg.tohpeprefix = TohpePrefixSearch{
-        SamplingBudget{k_all_one_hot_samples, 32, 64, 3}, SourcePool{16, 0}, 4,
-        ZBucketSearch{32, 0, 0.0f, 0.0f, 128}};
-    cfg.todd = ToddSearch{SamplingBudget{k_all_one_hot_samples, 32, 64, 3}, SourcePool{16, 0}, 4,
+    cfg.pool = ActionPool{256};
+    cfg.tohpe = TohpeSearch{SamplingBudget{k_all_one_hot_samples, 32, 64, 3}, SourcePool{256, 0}, 8};
+    cfg.todd = ToddSearch{SamplingBudget{k_all_one_hot_samples, 32, 64, 3}, SourcePool{256, 0}, 256,
                           ZBucketSearch{32, 0, 0.0f, 0.0f, 128}};
 
     const auto first = policy_iteration_impl(data, cfg, 123, 0);
@@ -526,9 +774,13 @@ void check_policy_iteration_merges_equivalent_parity_states() {
     require(first.states[0] == expected, "selected parity state should use canonical row ordering");
 
     const auto& chosen = first.chosen[0];
-    require(chosen.reduction == 4 && std::abs(chosen.final_score - (2.0f / 3.0f)) < 1e-6f,
-            "equivalent parity states should retain the greatest finalization score");
-    require(chosen.pool_size == 1 && chosen.pool_tohpe_size == 1 && chosen.pool_tohpeprefix_size == 0 &&
+    require(chosen.reduction == 2 && first.stats.mean_reduction == 2.0f,
+            "noncanonical input must report the actual four-to-two row reduction for every source");
+    require(first.stats.accepted > 1 && first.stats.accepted < 256,
+            "collision fixture must admit all generated candidates without truncation");
+    require(std::abs(chosen.final_score - first.stats.mean_reduction) < 1e-6f,
+            "equivalent parity states should retain the winning representative score");
+    require(chosen.pool_size == 1 && chosen.pool_tohpe_size == 1 &&
                 chosen.pool_todd_size == 0,
             "final pool metadata should describe unique state representatives");
 
@@ -536,29 +788,28 @@ void check_policy_iteration_merges_equivalent_parity_states() {
     require(second.chosen.size() == 1 && second.states.size() == 1 && second.states[0] == first.states[0] &&
                 second.chosen[0].final_score == chosen.final_score && second.chosen[0].source == chosen.source,
             "equivalent-state finalization should remain fixed-seed repeatable");
-}
 
-void check_tohpe_only_policy_continues_after_todd_stops() {
-    Matrix P(4, 3);
-    P[0].set(0);
-    P[1].set(0);
-    P[2].set(1);
-    P[3].set(2);
-    auto data = std::make_shared<MatrixWithData>(std::move(P), true);
-
-    PolicyConfig cfg;
-    cfg.selection.count = 1;
-    cfg.pool.final_size = 4;
-    cfg.tohpe = TohpeSearch{SamplingBudget{}, SourcePool{0, 0}, 1};
-    cfg.tohpeprefix = TohpePrefixSearch{SamplingBudget{8, 8, 0, 2}, SourcePool{4, 0}, 2,
-                                          ZBucketSearch{1, 8, 0.0f, 0.0f, 8}};
-    cfg.todd = ToddSearch{SamplingBudget{8, 8, 0, 2}, SourcePool{0, 0}, 2,
-                           ZBucketSearch{0, 0, 0.0f, 0.0f, 0}};
-
-    auto result = policy_iteration_impl(data, cfg, 123, 0);
-    require(result.stats.accepted_tohpe == 0, "disabled TOHPE source should not emit candidates");
-    require(result.stats.accepted_tohpeprefix > 0, "TOHPEprefix traversal should retain candidates");
-    require(result.stats.accepted_todd == 0, "disabled Todd source should not emit candidates");
+    // A nonlinear source score plus pool metadata checks that the retained
+    // exploration-score winner is scored using the settled unique pool.
+    cfg.scores.final = PolicyProgram({
+        {Op::LoadKnob, static_cast<std::uint16_t>(Knob::source)},
+        {Op::LoadKnob, static_cast<std::uint16_t>(Knob::source)}, {Op::Mul, 0},
+        {Op::LoadKnob, static_cast<std::uint16_t>(Knob::pool_size)},
+        {Op::LoadConst, 0}, {Op::Mul, 0}, {Op::Add, 0}}, {10.0f}, 0, PolicySite::Finalization);
+    cfg.scores.exploration = PolicyProgram(
+        {{Op::LoadKnob, static_cast<std::uint16_t>(Knob::source)}}, {}, 0, PolicySite::ExplorationPool);
+    const auto mixed = policy_iteration_impl(data, cfg, 123, 0);
+    const auto& stats = mixed.stats;
+    require(mixed.chosen.size() == 1 && stats.accepted_tohpe > 0 &&
+                stats.accepted_todd > 0,
+            "collision fixture must exercise multiple sources");
+    const auto& mixed_chosen = mixed.chosen[0];
+    const auto highest_source = CandidateSourceTodd;
+    require(mixed_chosen.source == highest_source && mixed_chosen.pool_score == static_cast<float>(highest_source),
+            "equivalent states must retain the candidate with the greatest exploration score");
+    const double expected_score = 10.0 + static_cast<double>(mixed_chosen.source * mixed_chosen.source);
+    require(std::abs(mixed_chosen.final_score - expected_score) < 1e-6,
+            "collisions must score only the retained exploration-score winner");
 }
 
 void check_tohpe_policy() {
@@ -573,160 +824,404 @@ void check_tohpe_policy() {
     cfg.selection.count = 1;
     cfg.pool.final_size = 4;
     cfg.tohpe = TohpeSearch{SamplingBudget{8, 8, 0, 2}, SourcePool{4, 0}, 2};
-    cfg.tohpeprefix = TohpePrefixSearch{};
     cfg.todd = ToddSearch{SamplingBudget{8, 8, 0, 2}, SourcePool{0, 0}, 2,
                            ZBucketSearch{0, 0, 0.0f, 0.0f, 0}};
 
     auto result = policy_iteration_impl(data, cfg, 123, 0);
     require(result.stats.accepted_tohpe > 0, "TOHPE should emit candidates");
-    require(result.stats.accepted_tohpeprefix == 0, "disabled TOHPEprefix source should not emit candidates");
     require(result.stats.accepted_todd == 0, "disabled Todd source should not emit candidates");
 }
 
-void check_tohpe_and_tohpeprefix_stats_merge() {
-    Matrix P(4, 3);
-    P[0].set(0);
-    P[1].set(0);
-    P[2].set(1);
-    P[3].set(2);
-    auto data = std::make_shared<MatrixWithData>(P, true);
-
-    const auto tohpe = TohpeSearch{SamplingBudget{8, 8, 0, 2}, SourcePool{4, 0}, 2};
-    const auto prefix = TohpePrefixSearch{SamplingBudget{8, 8, 0, 2}, SourcePool{4, 0}, 2,
-                                           ZBucketSearch{1, 8, 0.0f, 0.0f, 8}};
-    const auto todd_off = ToddSearch{SamplingBudget{}, SourcePool{0, 0}, 2,
-                                     ZBucketSearch{0, 0, 0.0f, 0.0f, 0}};
-
-    PolicyConfig tohpe_cfg;
-    tohpe_cfg.selection.count = 1;
-    tohpe_cfg.pool.final_size = 8;
-    tohpe_cfg.tohpe = tohpe;
-    tohpe_cfg.todd = todd_off;
-
-    PolicyConfig prefix_cfg = tohpe_cfg;
-    prefix_cfg.tohpe = TohpeSearch{SamplingBudget{}, SourcePool{0, 0}, 1};
-    prefix_cfg.tohpeprefix = prefix;
-
-    PolicyConfig both_cfg = tohpe_cfg;
-    both_cfg.tohpeprefix = prefix;
-
-    const auto tohpe_result = policy_iteration_impl(data, tohpe_cfg, 123, 0);
-    const auto prefix_result = policy_iteration_impl(data, prefix_cfg, 123, 0);
-    const auto both_result = policy_iteration_impl(data, both_cfg, 123, 0);
-    require(both_result.stats.accepted_tohpe == tohpe_result.stats.accepted_tohpe,
-            "TOHPE statistics should retain their source identity");
-    require(both_result.stats.accepted_tohpeprefix == prefix_result.stats.accepted_tohpeprefix,
-            "TOHPEprefix statistics should retain their source identity");
-}
-
-void check_tohpe_continues_after_todd_pool_is_filled() {
-    Matrix P(4, 3);
-    P[0].set(0);
-    P[1].set(0);
-    P[2].set(1);
-    P[3].set(2);
-    auto data = std::make_shared<MatrixWithData>(std::move(P), true);
-
+void check_policy_edge_cases() {
+    Matrix small(10, 4);
+    for (index_t i = 0; i < small.rows(); ++i)
+        for (index_t j = 0; j < small.cols(); ++j)
+            if (((i + 1) >> j) & 1) small[i].set(j);
     PolicyConfig cfg;
-    cfg.selection.count = 1;
-    cfg.pool.final_size = 8;
-    cfg.tohpe = TohpeSearch{SamplingBudget{}, SourcePool{0, 0}, 1};
-    cfg.tohpeprefix = TohpePrefixSearch{SamplingBudget{0, 0, 0, 2}, SourcePool{4, 0}, 2,
-                                          ZBucketSearch{3, 3, 0.0f, 0.0f, 3}};
-    cfg.todd = ToddSearch{SamplingBudget{8, 8, 0, 2}, SourcePool{1, 0}, 2,
-                           ZBucketSearch{1, 8, 0.0f, 0.0f, 8}};
+    cfg.tohpe = TohpeSearch{SamplingBudget{-1, 0, 0, 2}, SourcePool{1, 0}, 1, 1, 1};
+    cfg.todd.sampling = SamplingBudget{0, 0, 0, 2};
+    for (int mode : {0, 1, 4, 20}) {
+        auto data = std::make_shared<MatrixWithData>(small, false, mode);
+        const auto result = policy_iteration_impl(data, cfg, 37, 0);
+        require(result.stats.z_researched == 0 && !data->full_todd_ready(), "empty TODD budget did work");
+        require(result.states.size() == 1 && result.chosen[0].reduction == 5,
+                "zero reductions displaced a usable out-of-band TOHPE action");
+    }
 
-    auto result = policy_iteration_impl(data, cfg, 123, 0);
-    require(result.stats.total >= 3, "TOHPE minimum should continue shared bucket traversal");
-    require(result.stats.accepted_todd > 0, "Todd source should fill its pool before TOHPE-only continuation");
+    const Matrix input = policy_fixture();
+    auto data = std::make_shared<MatrixWithData>(input, true, 20);
+    cfg.todd = ToddSearch{SamplingBudget{-1, 0, 0, 2}, SourcePool{64, 0}, 4, ZBucketSearch{12, 12, 0, 0, 12}};
+    cfg.selection.count = cfg.pool.final_size = 64;
+    const auto mixed = policy_iteration_impl(data, cfg, 37, 0);
+    require(mixed.stats.accepted_todd && mixed.stats.accepted_tohpe, "mixed fixture needs both sources");
+    require(mixed.states == policy_iteration_impl(data, cfg, 37, 0).states, "lazy cache changed repeat selection");
+    cfg.tohpe.pool.keep = 0;
+    const auto id = static_cast<std::uint16_t>(Knob::bucket_id);
+    cfg.scores.exploration = PolicyProgram({{Op::LoadKnob, id}}, {}, 0, PolicySite::ExplorationPool);
+    cfg.scores.final = PolicyProgram({{Op::LoadKnob, id}}, {}, 0, PolicySite::Finalization);
+    const auto result = policy_iteration_impl(data, cfg, 37, 0);
+    require(result.stats.z_researched == 12 && result.states.size() > 1, "expected 12 researched buckets");
+    for (const auto& c : result.chosen) {
+        const auto expected = c.l == k_single_sentinel<Int>() ? data->index().single_id()[c.k]
+                                                              : data->index().pair_bucket_id(c.k, c.l);
+        require(c.pool_score == expected && c.final_score == expected, "bucket identity lost in scoring");
+    }
+    cfg.todd.buckets.random_fraction = 1;
+    const auto random = policy_iteration_impl(data, cfg, 37, 0);
+    require(random.stats.z_researched == 12 && random.states != result.states, "uniform sampling ignored");
+    cfg.todd.buckets.random_fraction = 0;
+    cfg.todd.buckets.temperature = 1;
+    require(policy_iteration_impl(data, cfg, 37, 0).states != result.states, "bucket temperature ignored");
+
+    cfg.todd.buckets.temperature = 0;
+    cfg.tohpe.pool.keep = 8;
+    cfg.scores.final = greedy_reduction_program(PolicySite::Finalization);
+    for (auto op : {Op::Pow, Op::Exp}) {
+        cfg.scores.exploration = op == Op::Pow
+            ? PolicyProgram({{Op::LoadConst, 0}, {Op::LoadConst, 1}, {op, 0}}, {-1, .5f}, 0, PolicySite::ExplorationPool)
+            : PolicyProgram({{Op::LoadConst, 0}, {op, 0}}, {100}, 0, PolicySite::ExplorationPool);
+        const auto invalid = policy_iteration_impl(data, cfg, 37, 0);
+        require(invalid.stats.nonfinite_score_count == invalid.stats.accepted && invalid.stats.accepted > 0,
+                "count every nonfinite exploration score, including evicted candidates");
+        require(std::isfinite(invalid.stats.mean_score), "invalid score contaminated statistics");
+        for (const auto& c : invalid.chosen)
+            require(c.pool_score == std::numeric_limits<float>::lowest() && c.num_better_pool_score == 0,
+                    "nonfinite score reached the heap or ranks");
+    }
+
+    cfg.tohpe.pool.keep = 0;
+    cfg.scores.exploration = greedy_reduction_program(PolicySite::ExplorationPool);
+    cfg.selection = ActionSelection{1, "softmax", 1};
+    for (int seed = 0; seed < 16; ++seed) {
+        auto pick = [&](float offset) {
+            cfg.scores.final = PolicyProgram({{Op::LoadConst, 0}}, {offset}, 0, PolicySite::Finalization);
+            return policy_iteration_impl(data, cfg, seed, 0).states;
+        };
+        require(pick(0) == pick(1e9f), "Gumbel selection must be invariant to constant score offsets");
+    }
 }
 
-void check_todd_tohpe_prefix() {
-    Matrix P(4, 3);
-    P[0].set(0);
-    P[1].set(0);
-    P[2].set(1);
-    P[3].set(2);
-    auto data = std::make_shared<MatrixWithData>(std::move(P), true);
+void check_sampling_coverage_and_uniqueness() {
+    for (index_t dim = 0; dim <= 8; ++dim) {
+        const index_t universe = (index_t{1} << dim) - 1;
+        const std::array<std::array<index_t, 3>, 5> budgets{{
+            {0, universe, 0}, {0, universe / 2, universe - universe / 2},
+            {dim, universe + 1, universe + 1}, {0, 0, universe}, {0, 0, 0}}};
+        for (const auto& caps : budgets) {
+            for (index_t seed = 1; seed <= 4; ++seed) {
+                PyRNG rng(seed);
+                std::unordered_set<Row, RowHash, RowEq> seen;
+                rng.for_each_capped_bitvector(dim, caps, 2, [&](RowCView coefs, const char* src) {
+                    require(!coefs.none(), "sampler emitted the zero vector");
+                    require(seen.emplace(coefs).second, "sampling phases emitted a duplicate");
+                    require(std::string(src) == "oh" || std::string(src) == "sparse" ||
+                                std::string(src) == "dense", "sampler lost provenance");
+                });
+                const bool empty = caps == std::array<index_t, 3>{0, 0, 0};
+                require(seen.size() == (empty ? 0 : universe),
+                        "saturated sparse+dense budget must cover the full nonzero space");
+            }
+        }
+    }
 
-    FullToddGenerator generator(data);
-    auto              ns = generator.make(0);
-    require(ns.tohpe_prefix_size() > 0, "TODD basis should retain a TOHPE prefix");
-    require(ns.tohpe_prefix_size() <= ns.basis().rows(), "TOHPE prefix exceeds TODD basis");
+    // Below saturation, sparse samples stay in their requested weight range;
+    // dense samples must fill their quota without duplicating either phase.
+    PyRNG rng(41);
+    std::unordered_set<Row, RowHash, RowEq> seen;
+    std::array<index_t, 3> counts{};
+    rng.for_each_capped_bitvector(8, {3, 20, 30}, 2, [&](RowCView coefs, const char* src) {
+        require(seen.emplace(coefs).second, "mixed sampling emitted a duplicate");
+        if (std::string(src) == "oh") {
+            ++counts[0];
+            require(coefs.count() == 1, "one-hot sample has the wrong weight");
+        } else if (std::string(src) == "sparse") {
+            ++counts[1];
+            require(coefs.count() == 2, "sparse sample has the wrong weight");
+        } else {
+            ++counts[2];
+        }
+    });
+    require(counts == std::array<index_t, 3>{3, 20, 30}, "mixed sampling underfilled its quotas");
+
+    // The old fallback stopped at dimension 20. Unequal weight-class sizes
+    // leave unseen weight-three vectors after the bounded random attempts.
+    for (index_t dim : {index_t{21}, index_t{65}}) {
+        const index_t pairs = dim * (dim - 1) / 2;
+        const index_t triples = dim * (dim - 1) * (dim - 2) / 6;
+        seen.clear();
+        rng.for_each_capped_bitvector(dim, {0, pairs + triples, 0}, 3, [&](RowCView coefs) {
+            require(coefs.count() == 2 || coefs.count() == 3, "sparse fallback escaped its weights");
+            require(seen.emplace(coefs).second, "sparse fallback emitted a duplicate");
+        });
+        require(seen.size() == pairs + triples, "sparse sampling must exhaust spaces above dimension 20");
+    }
 }
 
-void check_tohpe_only_basis_request() {
-    Matrix P(4, 3);
-    P[0].set(0);
-    P[1].set(0);
-    P[2].set(1);
-    P[3].set(2);
-    auto data = std::make_shared<MatrixWithData>(std::move(P), false);
+void check_sampling_extreme_budgets() {
+    const index_t max_count = std::numeric_limits<index_t>::max();
+    const index_t api_max = static_cast<index_t>(std::numeric_limits<Int>::max());
+    // Tiny/degenerate spaces with huge quotas must clamp before reserving or
+    // adding budgets. The last case also tests overflow-safe internal addition.
+    for (index_t dim : {0, 1, 2, 8, 12}) {
+        const index_t universe = (index_t{1} << dim) - 1;
+        const std::array<std::array<index_t, 3>, 5> budgets{{
+            {0, api_max, 0}, {0, 0, api_max}, {max_count, api_max, api_max},
+            {0, universe / 2, universe - universe / 2}, {0, max_count, max_count}}};
+        for (const auto& caps : budgets) {
+            PyRNG rng(91);
+            std::unordered_set<Row, RowHash, RowEq> seen;
+            rng.for_each_capped_bitvector(dim, caps, 2, [&](RowCView coefs) {
+                require(coefs.size() == dim && !coefs.none(), "extreme budget emitted an invalid vector");
+                require(seen.emplace(coefs).second, "extreme budget emitted a duplicate");
+            });
+            require(seen.size() == universe, "extreme budget missed part of the full space");
+        }
+    }
 
-    const auto bucket_id = data->index().single_id()[0];
-    const Row  z         = data->index().key_of(bucket_id);
-    std::vector<SumEntry> entries;
-    require(data->index().materialize_bucket(bucket_id, entries) && !entries.empty(),
-            "TOHPE-only request needs a materialized bucket");
-
-    FullToddGenerator generator(data);
-    auto generated = generator.solution_basis(z.cview(), entries.data(), static_cast<index_t>(entries.size()),
-                                              SolutionBasisRequest::TohpeOnly);
-    require(generated.basis.rows() <= data->tohpe_basis().rows(), "TOHPE-only basis exceeds TOHPE dimension");
-    require(generated.tohpe_prefix_size == generated.basis.rows(),
-            "TOHPE-only basis should consist entirely of its prefix");
+    // Exhaust a tractable sparse class even when the full space is enormous.
+    // 243 and 729 match the observed GF32/GF64 TOHPE dimensions. Dense samples
+    // must fill their quota without repeating any sparse or one-hot vector.
+    for (index_t dim : {63, 64, 65, 129, 243, 729}) {
+        const index_t pairs = dim * (dim - 1) / 2;
+        PyRNG rng(102);
+        std::unordered_set<Row, RowHash, RowEq> seen;
+        std::array<index_t, 3> counts{};
+        rng.for_each_capped_bitvector(dim, {max_count, pairs + 100, 257}, 2,
+            [&](RowCView coefs, const char* src) {
+                require(coefs.size() == dim && !coefs.none(), "wide sampler emitted an invalid vector");
+                require(seen.emplace(coefs).second, "wide sampler emitted a duplicate");
+                if (std::string(src) == "oh") {
+                    require(coefs.count() == 1, "wide one-hot sample has wrong weight");
+                    ++counts[0];
+                } else if (std::string(src) == "sparse") {
+                    require(coefs.count() == 2, "wide sparse sample has wrong weight");
+                    ++counts[1];
+                } else {
+                    require(std::string(src) == "dense", "wide sampler lost provenance");
+                    ++counts[2];
+                }
+            });
+        require(counts == std::array<index_t, 3>{dim, pairs, 257},
+                "wide sampler did not exhaust its sparse space or fill its dense quota");
+    }
 }
 
-void check_tohpe_only_request_keeps_full_todd_cache_lazy() {
-    Matrix P(4, 3);
-    P[0].set(0);
-    P[1].set(0);
-    P[2].set(1);
-    P[3].set(2);
-    auto data = std::make_shared<MatrixWithData>(std::move(P), true);
-    require(!data->full_todd_ready(), "Full-Todd cache should start empty");
-
-    const auto bucket_id = data->index().single_id()[0];
-    const Row  z         = data->index().key_of(bucket_id);
-    std::vector<SumEntry> entries;
-    require(data->index().materialize_bucket(bucket_id, entries) && !entries.empty(),
-            "lazy cache check needs a materialized bucket");
-
-    FullToddGenerator generator(data);
-    (void)generator.solution_basis(z.cview(), entries.data(), static_cast<index_t>(entries.size()),
-                                   SolutionBasisRequest::TohpeOnly);
-    require(!data->full_todd_ready(), "TOHPE-only request should not build Full-Todd data");
-    auto both = generator.make(z.cview(), entries.data(), static_cast<index_t>(entries.size()),
-                               SolutionBasisRequest::Both);
-    require(both.tohpe_prefix_size() > 0 && both.tohpe_prefix_size() <= both.basis().rows(),
-            "both request should expose the compact TOHPE prefix in the full basis");
-    require(data->full_todd_ready(), "Todd request should build Full-Todd data");
+void check_sampling_primitives() {
+    for (index_t seed = 1; seed <= 32; ++seed) {
+        PyRNG rng(seed);
+        for (std::uint32_t n = 0; n <= 16; ++n) {
+            for (index_t k = 0; k <= n; ++k) {
+                const auto zero_based = rng.floyd_sample_0n(n, k);
+                const auto one_based = rng.floyd_sample_1n(n, k);
+                const std::unordered_set<std::uint32_t> z(zero_based.begin(), zero_based.end());
+                const std::unordered_set<std::uint32_t> o(one_based.begin(), one_based.end());
+                require(z.size() == k && o.size() == k, "Floyd sampler repeated an index");
+                for (auto value : z)
+                    require(value < n, "zero-based sample escaped its range");
+                for (auto value : o)
+                    require(value >= 1 && value <= n, "one-based sample escaped its range");
+            }
+        }
+        Matrix basis(4, 4);
+        const auto special = rng.sample_special_bitvec(basis, 0, 0, 100);
+        const std::unordered_set<Row, RowHash, RowEq> distinct(special.begin(), special.end());
+        require(special.size() == 15 && distinct.size() == 15,
+                "special sampler must cover the nonzero space without duplicates");
+    }
+    // Fixed seed, broad bounds: catch the former 2x bias toward all-ones when
+    // a zero draw was replaced by 11 instead of being rejected and redrawn.
+    PyRNG rng(777);
+    std::array<index_t, 4> counts{};
+    for (index_t i = 0; i < 6000; ++i) {
+        const Row row = rng.sample_bitvector(2);
+        ++counts[row.data()[0]];
+    }
+    require(counts[0] == 0, "dense sampler emitted zero");
+    for (index_t i = 1; i < counts.size(); ++i)
+        require(counts[i] >= 1700 && counts[i] <= 2300, "dense sampler strongly biases a nonzero vector");
 }
 
-void check_two_region_sampling() {
-    PyRNG            rng(7);
-    std::vector<Row> rows;
-    rng.for_each_capped_bitvector_regions(
-        3, 2, {2, 0, 3}, 2, {3, 0, 7}, 2, [&](RowCView coefs) { rows.emplace_back(coefs); });
-
-    std::unordered_set<Row, RowHash, RowEq> unique(rows.begin(), rows.end());
-    require(rows.size() == 7, "two-region sampler should emit the full non-zero universe once");
-    require(unique.size() == rows.size(), "two-region sampler emitted a collision");
-    require(!rows[0].test(2) && !rows[1].test(2), "prefix samples must be emitted first");
+void check_strict_population_ranks() {
+    SeenValues empty;
+    empty.finalize();
+    require(empty.better_red(0) == 0 && empty.better_dim(0) == 0 && empty.better_score(0) == 0,
+            "empty population has no better candidates");
+    SeenValues values;
+    values.observe(5, 3, 7);
+    values.finalize();
+    require(values.better_red(5) == 0 && values.better_dim(3) == 0 && values.better_score(7) == 0,
+            "a single candidate must have zero rank");
+    SeenValues other;
+    other.observe(5, 3, 7); // tie
+    other.observe(2, 1, -2);
+    other.observe(9, 6, 11);
+    values.merge_from(other);
+    values.finalize();
+    require(values.better_red(5) == 1 && values.better_dim(3) == 1 && values.better_score(7) == 1,
+            "rank must count strictly better candidates, excluding ties");
+    require(values.better_red(2) == 3 && values.better_dim(1) == 3 && values.better_score(-2) == 3,
+            "worst candidate should have rank population_size - 1");
+    require(values.better_red(-1) == 4 && values.better_dim(-1) == 4 && values.better_score(-3) == 4,
+            "queries below all observations should count the whole population");
+    require(values.better_red(std::numeric_limits<Int>::max()) == 0 &&
+                values.better_dim(std::numeric_limits<Int>::max()) == 0 && values.better_score(11) == 0,
+            "queries at or above the maximum must have zero rank");
 }
 
-void check_two_region_sampling_routes_sources() {
-    PyRNG            rng(17);
-    std::vector<Row> prefix_rows;
-    std::vector<Row> full_rows;
-    rng.for_each_capped_bitvector_regions(
-        3, 2, {2, 0, 0}, 2, {3, 0, 4}, 2, [&](RowCView coefs) { prefix_rows.emplace_back(coefs); },
-        [&](RowCView coefs) { full_rows.emplace_back(coefs); });
+void check_softmax_selection_seed() {
+    const Matrix input = policy_fixture();
+    auto data = std::make_shared<MatrixWithData>(input, false);
+    PolicyConfig cfg;
+    cfg.tohpe = TohpeSearch{SamplingBudget{k_all_one_hot_samples, 0, 0, 2}, SourcePool{64, 0}, 8};
+    cfg.todd.pool = SourcePool{0, 0};
+    cfg.pool = ActionPool{64};
+    cfg.selection = ActionSelection{8, "softmax", 10.0f};
+    const auto first = policy_iteration_impl(data, cfg, 37, 0);
+    const auto repeat = policy_iteration_impl(data, cfg, 37, 0);
+    const auto offset = policy_iteration_impl(data, cfg, 37, 1);
+    require(first.states.size() == 8 && first.states == repeat.states, "softmax replay must be deterministic");
+    require(first.states != offset.states, "softmax must use the matrix seed including the step offset");
+    // With all one-hot samples and no stochastic sampling, the full pool is unchanged.
+    cfg.selection.count = 64;
+    require(policy_iteration_impl(data, cfg, 37, 0).states == policy_iteration_impl(data, cfg, 37, 1).states,
+            "softmax seed fixture changed the underlying population");
+}
 
-    require(prefix_rows.size() == 2, "prefix callback should receive its complete budget");
-    std::unordered_set<Row, RowHash, RowEq> seen(prefix_rows.begin(), prefix_rows.end());
-    for (const Row& row : full_rows)
-        require(seen.insert(row).second, "full callback collided with a prefix coefficient");
+void check_tohpe_raw_top_k() {
+    const Matrix input = policy_fixture();
+    auto data = std::make_shared<MatrixWithData>(input, false);
+    PolicyConfig cfg;
+    cfg.selection = ActionSelection{16, "best", 0.0f};
+    cfg.pool = ActionPool{16};
+    cfg.tohpe = TohpeSearch{SamplingBudget{k_all_one_hot_samples, 32, 64, 3}, SourcePool{3, 0}, 8};
+    cfg.todd.pool = SourcePool{0, 0};
+    const auto narrow = policy_iteration_impl(data, cfg, 37, 0);
+    cfg.tohpe.pool.keep = 8;
+    const auto wide = policy_iteration_impl(data, cfg, 37, 0);
+    require(narrow.states.size() < 3 && wide.states.size() > 3,
+            "TOHPE should cap raw candidates before canonical deduplication");
+    require(narrow.stats.accepted == wide.stats.accepted, "TOHPE retention changed generation");
+}
+
+void check_distinct_source_top_k() {
+    const Matrix input = policy_fixture();
+    auto data = std::make_shared<MatrixWithData>(input, true);
+    PolicyConfig cfg;
+    // With identical reduction scores at both stages, the first K states of
+    // an untruncated search are the exact reference, including tie order.
+    constexpr int capacity = 65536;
+    cfg.selection = ActionSelection{capacity, "best", 0.0f};
+    cfg.pool = ActionPool{capacity};
+    const SamplingBudget sampling{k_all_one_hot_samples, 32, 64, 3};
+    const ZBucketSearch buckets{64, 64, 0.0f, 0.0f, 64};
+    cfg.tohpe = TohpeSearch{sampling, SourcePool{0, 0}, 8};
+    cfg.todd = ToddSearch{sampling, SourcePool{0, 0}, 8, buckets};
+    auto& pool = cfg.todd.pool;
+    pool.keep = capacity;
+    const auto reference = policy_iteration_impl(data, cfg, 37, 0);
+    require(reference.stats.accepted < capacity && reference.states.size() > 3,
+            "source fixture requires multiple states and an untruncated reference");
+    for (int keep : {1, 3, 8, 16}) {
+        pool.keep = keep;
+        const auto result = policy_iteration_impl(data, cfg, 37, 0);
+        require(result.stats.accepted == reference.stats.accepted &&
+                    result.stats.z_researched == reference.stats.z_researched,
+                "distinct retention changed generation");
+        require(result.states.size() == std::min<std::size_t>(keep, reference.states.size()),
+                "duplicates consumed source capacity");
+        for (std::size_t i = 0; i < result.states.size(); ++i) {
+            require(result.states[i] == reference.states[i] &&
+                        result.chosen[i].pool_score == reference.chosen[i].pool_score &&
+                        result.chosen[i].num_better_pool_score == reference.chosen[i].num_better_pool_score,
+                    "retained states differ from the best distinct reference states");
+        }
+    }
+}
+
+void check_sampled_policy_states() {
+    const Matrix input = policy_fixture();
+    const Tensor3D signature(input);
+    for (int lazy_mode : {0, 20}) {
+        for (bool enable_todd : {false, true}) {
+            for (const char* selection : {"best", "softmax"}) {
+                auto data = std::make_shared<MatrixWithData>(input, enable_todd, lazy_mode);
+                PolicyConfig cfg;
+                cfg.selection = ActionSelection{32, selection, 1.0f};
+                cfg.pool = ActionPool{32};
+                cfg.tohpe = TohpeSearch{SamplingBudget{4, 8, 8, 3}, SourcePool{32, 0}, 8};
+                cfg.todd = ToddSearch{SamplingBudget{4, 8, 8, 3}, SourcePool{enable_todd ? 32 : 0, 0}, 8,
+                                      ZBucketSearch{16, 16, 0.0f, 0.0f, 16}};
+                const auto result = policy_iteration_impl(data, cfg, 37, 0);
+                require(result.states.size() > 1 && result.chosen.size() == result.states.size(),
+                        "sampling fixture should return multiple actions");
+                for (std::size_t i = 0; i < result.states.size(); ++i) {
+                    const auto& state = result.states[i];
+                    require(Tensor3D(state) == signature, "sampled action changed the parity tensor");
+                    require(state == canonical_parity_matrix(state), "final state is not canonical");
+                    require(result.chosen[i].pool_size == result.states.size(),
+                            "pool metadata must describe the unique pool before selection");
+                    for (std::size_t j = 0; j < i; ++j)
+                        require(state != result.states[j], "final pool contains duplicate states");
+                }
+            }
+        }
+    }
+}
+
+void check_policy_population_rank_normalization() {
+    const Matrix input = policy_fixture();
+    const auto rank_sum = [](bool normalized) {
+        const auto knobs = normalized
+            ? std::array{Knob::nrank_red, Knob::nrank_dim, Knob::nrank_score}
+            : std::array{Knob::rank_red, Knob::rank_dim, Knob::rank_score};
+        return PolicyProgram({{Op::LoadKnob, static_cast<std::uint16_t>(knobs[0])},
+                              {Op::LoadKnob, static_cast<std::uint16_t>(knobs[1])}, {Op::Add, 0},
+                              {Op::LoadKnob, static_cast<std::uint16_t>(knobs[2])}, {Op::Add, 0}},
+                             {}, 0, PolicySite::Finalization);
+    };
+    for (int mode : {0, 20}) {
+        for (bool todd_enabled : {false, true}) {
+            index_t population = 0;
+            for (Int size : {1, 8, 32}) {
+                auto data = std::make_shared<MatrixWithData>(input, todd_enabled, mode);
+                PolicyConfig cfg;
+                cfg.selection = ActionSelection{size, "best", 0};
+                cfg.pool = ActionPool{size};
+                cfg.tohpe = TohpeSearch{SamplingBudget{4, 8, 8, 3}, SourcePool{32, 0}, 8};
+                cfg.todd = ToddSearch{SamplingBudget{4, 8, 8, 3}, SourcePool{todd_enabled ? 32 : 0, 0}, 8,
+                                      ZBucketSearch{16, 16, 0, 0, 16}};
+                cfg.scores.final = rank_sum(false);
+                const auto raw = policy_iteration_impl(data, cfg, 37, 0);
+                require(!raw.chosen.empty() && raw.stats.accepted > 32,
+                        "rank fixture needs truncation of the generated population");
+                if (population == 0) population = raw.stats.accepted;
+                require(raw.stats.accepted == population, "final_size must not change rank population");
+
+                cfg.scores.final = rank_sum(true);
+                const auto norm = policy_iteration_impl(data, cfg, 37, 0);
+                require(norm.states.size() == raw.states.size(), "rank normalization changed unique pool size");
+                for (std::size_t i = 0; i < norm.states.size(); ++i) {
+                    const auto it = std::find(raw.states.begin(), raw.states.end(), norm.states[i]);
+                    require(it != raw.states.end(), "normalized pool lost a raw-ranked state");
+                    const auto j = static_cast<std::size_t>(it - raw.states.begin());
+                    const double expected = raw.chosen[j].final_score / double(population);
+                    require(std::abs(norm.chosen[i].final_score - expected) < 1e-5,
+                            "nrank denominator must include discarded and colliding candidates");
+                    require(norm.chosen[i].final_score >= 0 && norm.chosen[i].final_score < 3,
+                            "sum of three normalized ranks must lie in [0,3)");
+                    if (!todd_enabled)
+                        require(norm.chosen[i].num_better_dim == 0,
+                                "constant TOHPE dimension must have zero strict dimension rank");
+                }
+
+                cfg.scores.final = PolicyProgram({{Op::LoadKnob, static_cast<std::uint16_t>(Knob::population_size)}},
+                                                {}, 0, PolicySite::Finalization);
+                const auto count = policy_iteration_impl(data, cfg, 37, 0);
+                for (const auto& c : count.chosen)
+                    require(c.final_score == population, "population_size knob must match all accepted candidates");
+            }
+        }
+    }
 }
 
 } // namespace
@@ -740,22 +1235,27 @@ int main() {
         check_todd_index_duplicate_order();
         check_bucket_lengths();
         check_packed_count_storage();
+        check_worker_workspace();
         check_count_selection_tie_order();
-        check_top_bucket_tie_order();
+        check_bucket_order();
+        check_policy_edge_cases();
         check_portable_random_and_seed_contract();
         check_candidate_tie_order();
+        check_exploration_score_feature_contract();
+        check_tohpe_reduction_target_band();
         check_policy_iteration_smoke();
         check_policy_iteration_repeatability();
         check_policy_iteration_merges_equivalent_parity_states();
-        check_tohpe_only_policy_continues_after_todd_stops();
         check_tohpe_policy();
-        check_tohpe_and_tohpeprefix_stats_merge();
-        check_tohpe_continues_after_todd_pool_is_filled();
-        check_todd_tohpe_prefix();
-        check_tohpe_only_basis_request();
-        check_tohpe_only_request_keeps_full_todd_cache_lazy();
-        check_two_region_sampling();
-        check_two_region_sampling_routes_sources();
+        check_sampling_primitives();
+        check_sampling_coverage_and_uniqueness();
+        check_sampling_extreme_budgets();
+        check_softmax_selection_seed();
+        check_tohpe_raw_top_k();
+        check_distinct_source_top_k();
+        check_sampled_policy_states();
+        check_strict_population_ranks();
+        check_policy_population_rank_normalization();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

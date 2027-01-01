@@ -1,21 +1,14 @@
 include(FetchContent)
 
-# Boost
-if(POLICY CMP0167)
-  cmake_policy(SET CMP0167 NEW)
+if(VARTODD_ENABLE_NPY)
+    find_package(ZLIB REQUIRED)
+    FetchContent_Declare(cnpy++
+        GIT_REPOSITORY https://github.com/mreininghaus/cnpypp.git
+        GIT_TAG c6cd4e2078e4f39e862720b66fb211c45577c510
+    )
+    FetchContent_MakeAvailable(cnpy++)
 endif()
-find_package(Boost 1.70 REQUIRED)
 
-# ZLIB
-find_package(ZLIB REQUIRED)
-FetchContent_Declare(cnpy++
-    GIT_REPOSITORY https://github.com/mreininghaus/cnpypp.git
-    GIT_TAG c6cd4e2078e4f39e862720b66fb211c45577c510
-)
-FetchContent_MakeAvailable(cnpy++)
-
-
-# Ankerl unordered map implementation (
 FetchContent_Declare(
     unordered_dense
     GIT_REPOSITORY https://github.com/martinus/unordered_dense.git
@@ -28,7 +21,6 @@ if(BUILD_PYTHON_BINDINGS)
     set(PY_VERSION_SUFFIX "")
     set(PY_FULL_VERSION ${PROJECT_VERSION}${PY_VERSION_SUFFIX})
 
-    # ---- Zlib: used only in python_wrapper ----
     FetchContent_Declare(
         pybind11
         GIT_REPOSITORY https://github.com/pybind/pybind11.git

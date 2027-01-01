@@ -25,3 +25,7 @@ data/baseline_npy/fastTODD_results.txt
 
 *pyvartodd*
 *.venv*
+
+# Local matrix inputs and results
+*.npy
+*.npz

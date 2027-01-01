@@ -13,6 +13,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <unordered_map>
 #include <vector>
 
 namespace todd {
@@ -122,51 +123,57 @@ inline bool insert_into_y_basis(Row& y, Matrix& basis, PivotMap& pivY) {
     return false;
 }
 
-inline Matrix build_transformed_tohpe_prefix(const Matrix& tohpe, const SumEntry* ptr, index_t len,
+inline Matrix build_transformed_tohpe_basis(const Matrix& tohpe, const SumEntry* ptr, index_t len,
                                            PivotMap& pivY, index_t y_width) {
-    // A zero-dimensional prefix still lives in the full y space. In particular,
-    // legacy callers may pass a default 0x0 matrix as an empty prefix.
+    // Transform the TOHPE basis first to preserve the full TODD sampling order.
     Matrix basis(0, y_width);
     basis.reserve_rows(tohpe.rows());
     pivY.reset(static_cast<std::size_t>(y_width));
 
+    // insert_into_y_basis copies accepted rows. Reuse the temporary even
+    // when a large TOHPE basis must be transformed for every bucket.
+    Row y(tohpe.rows() ? y_width : 0);
     for (index_t i = 0; i < tohpe.rows(); ++i) {
-        Row y = tohpe[i];
+        assign(y, tohpe[i]);
         apply_solution_transform(y, ptr, len);
         insert_into_y_basis(y, basis, pivY);
     }
     return basis;
 }
+
+// One workspace per bucket scan. Returned bases own their storage.
+struct ToddSolveWorkspace {
+    PivotMap pivA, pivY;
+    Matrix pivot_rows;
+    Row row;
+    std::vector<index_t> support;
+    index_t tohpe_dim = 0;
+};
 } // namespace detail
 
-struct GeneratedSolutionBasis {
-    Matrix  basis;
-    index_t tohpe_prefix_size = 0;
-};
-
 template <class FillRow>
-GeneratedSolutionBasis solve_and_build_solution_basis_generated(index_t rows, index_t cols, index_t divider,
-                                                                const Matrix& tohpe, const SumEntry* ptr, index_t len,
-                                                                FillRow&& fill_row) {
+Matrix solve_and_build_solution_basis_generated(index_t rows, index_t cols, index_t divider,
+                                                const Matrix& tohpe, const SumEntry* ptr, index_t len,
+                                                FillRow&& fill_row,
+                                                detail::ToddSolveWorkspace& work) {
+    work.tohpe_dim = 0;
     if (divider > cols)
         throw std::invalid_argument("solve_and_build_solution_basis_generated: divider > cols");
     const index_t nY = cols - divider;
     if (nY == 0)
-        return {Matrix(0, 0), 0};
+        return Matrix(0, 0);
     if (tohpe.rows() != 0 && tohpe.cols() != nY)
         throw std::invalid_argument("solve_and_build_solution_basis_generated: tohpe width mismatch");
 
-    static thread_local PivotMap pivA;
-    static thread_local PivotMap pivY;
-
-    pivA.reset(static_cast<std::size_t>(divider));
-    Matrix basis = detail::build_transformed_tohpe_prefix(tohpe, ptr, len, pivY, nY);
-    Matrix pivot_rows(0, cols);
-    Row    row(cols);
+    auto& [pivA, pivY, pivot_rows, row, support, tohpe_dim] = work;
+    pivA.reset(divider);
+    Matrix basis = detail::build_transformed_tohpe_basis(tohpe, ptr, len, pivY, nY);
+    tohpe_dim = basis.rows();
+    pivot_rows.resize_zeroed(0, cols);
+    if (row.size() != cols) row = Row(cols);
 
     const index_t full_rank = nY;
     pivot_rows.reserve_rows(std::min(rows, divider));
-    const index_t tohpe_prefix_size = basis.rows();
     for (index_t i = 0; i < rows && basis.rows() < full_rank; ++i) {
         row.reset();
         fill_row(i, row.view());
@@ -184,10 +191,7 @@ GeneratedSolutionBasis solve_and_build_solution_basis_generated(index_t rows, in
             p = rowv.find_next(p);
         }
 
-        // if (p == RowView::npos)
-            // continue;
-
-        if (p < divider) {
+        if (p == RowView::npos || p < divider) {
             continue;
         }
 
@@ -195,7 +199,16 @@ GeneratedSolutionBasis solve_and_build_solution_basis_generated(index_t rows, in
         detail::apply_solution_transform(y, ptr, len);
         detail::insert_into_y_basis(y, basis, pivY);
     }
-    return {std::move(basis), tohpe_prefix_size};
+    return basis;
+}
+
+template <class FillRow>
+Matrix solve_and_build_solution_basis_generated(index_t rows, index_t cols, index_t divider,
+                                                const Matrix& tohpe, const SumEntry* ptr, index_t len,
+                                                FillRow&& fill_row) {
+    detail::ToddSolveWorkspace work;
+    return solve_and_build_solution_basis_generated(rows, cols, divider, tohpe, ptr, len,
+                                                    std::forward<FillRow>(fill_row), work);
 }
 
 struct HashKeyHash {
@@ -212,16 +225,24 @@ struct HashKeyHash {
 
 namespace detail {
 
+struct DuplicateBucket {
+    std::uint32_t id;
+    std::uint32_t begin;
+    std::uint32_t end;
+
+    // The first member is stored separately as the representative.
+    std::uint32_t size() const noexcept { return 1 + (end - begin); }
+};
+
 class BucketLengths {
   public:
-    void assign(const std::vector<std::uint32_t>& counts, std::uint32_t max_count) {
-        if (max_count <= std::numeric_limits<std::uint8_t>::max()) {
-            storage_ = narrow_<std::uint8_t>(counts);
-        } else if (max_count <= std::numeric_limits<std::uint16_t>::max()) {
-            storage_ = narrow_<std::uint16_t>(counts);
-        } else {
-            storage_ = counts;
-        }
+    void assign(std::size_t count, std::uint32_t max_count, const std::vector<DuplicateBucket>& duplicates) {
+        if (max_count <= std::numeric_limits<std::uint8_t>::max())
+            fill_<std::uint8_t>(count, duplicates);
+        else if (max_count <= std::numeric_limits<std::uint16_t>::max())
+            fill_<std::uint16_t>(count, duplicates);
+        else
+            fill_<std::uint32_t>(count, duplicates);
     }
 
     index_t get(std::size_t id) const noexcept {
@@ -264,20 +285,24 @@ class BucketLengths {
 
   private:
     template <class Count>
-    static std::vector<Count> narrow_(const std::vector<std::uint32_t>& counts) {
-        std::vector<Count> out;
-        out.reserve(counts.size());
-        for (const std::uint32_t count : counts) {
-            assert(count <= std::numeric_limits<Count>::max());
-            out.push_back(static_cast<Count>(count));
+    void fill_(std::size_t count, const std::vector<DuplicateBucket>& duplicates) {
+        using Buffer = std::vector<Count>;
+        if (!std::holds_alternative<Buffer>(storage_))
+            storage_.emplace<Buffer>();
+        auto& out = std::get<Buffer>(storage_);
+        out.assign(count, Count{1});
+        for (const auto& bucket : duplicates) {
+            assert(bucket.id < count && bucket.size() <= std::numeric_limits<Count>::max());
+            out[bucket.id] = static_cast<Count>(bucket.size());
         }
-        return out;
     }
 
     std::variant<std::vector<std::uint8_t>, std::vector<std::uint16_t>, std::vector<std::uint32_t>> storage_;
 };
 
 } // namespace detail
+
+class PyRNG;
 
 // Index row and row-pair sums by the resulting GF(2) vector.
 class ToddIndex {
@@ -298,8 +323,32 @@ class ToddIndex {
     }
     std::size_t bucket_length_bytes() const noexcept { return bucket_len_.count_bytes(); }
 
-    std::vector<BucketIdSize>&                sum_bucket_id_sizes_scratch() const;
-    std::vector<BucketIdSize>&                top_sum_bucket_id_sizes_scratch(std::size_t max_count) const;
+    // Per-iteration cursor. Only buckets with collisions have explicit ID lists.
+    class BucketOrder {
+      public:
+        BucketOrder(const ToddIndex& index, double temperature, double random_fraction, PyRNG& rng);
+        BucketIdSize next();
+
+      private:
+        struct Group {
+            std::uint32_t size;
+            std::vector<std::uint32_t> ids;
+            std::size_t remaining;
+            double weight;
+        };
+        const ToddIndex& index_;
+        PyRNG& rng_;
+        double temperature_;
+        double random_fraction_;
+        std::vector<Group> groups_;
+        std::uint32_t weight_base_ = 0;
+        std::uint32_t next_singleton_ = 0;
+        std::unordered_map<std::uint32_t, std::uint32_t> swaps_;
+
+        std::size_t choose_group(bool uniform);
+        std::uint32_t take_singleton(std::uint32_t pos, std::uint32_t last);
+    };
+
     const std::vector<std::uint32_t>&         single_id() const noexcept { return single_id_; }
     std::uint32_t pair_bucket_id(index_t i, index_t j) const noexcept {
         assert(i != j);
@@ -323,20 +372,17 @@ class ToddIndex {
     std::vector<std::size_t>                                          pair_row_off_;
     detail::BucketLengths                                             bucket_len_;
     index_t                                                           max_bucket_{};
-    mutable std::vector<BucketIdSize>                                 scratch_bucket_id_sizes_;
     std::size_t                                                       lookup_mask_{};
     std::uint32_t                                                     slot_id_mask_{};
     unsigned                                                          slot_id_bits_{};
     unsigned                                                          slot_fingerprint_bits_{};
 
-    struct DuplicateBucket {
-        std::uint32_t id;
-        std::uint32_t begin;
-        std::uint32_t end;
-    };
+    using DuplicateBucket = detail::DuplicateBucket;
     std::vector<DuplicateBucket> duplicate_buckets_;
     std::vector<std::uint32_t>   duplicate_positions_;
 
+    friend class MatrixWithData;
+    void        rebuild_();
     void        build_masks_();
     void        build_row_hashes_();
     void        build_sum_buckets_();

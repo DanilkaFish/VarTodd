@@ -55,10 +55,10 @@ enum class Knob : std::uint16_t {
     // pool composition (finalization only)
     pool_size,
     pool_tohpe,
-    pool_prefix,
+    pool_prefix, // retired wire slot 20
     pool_todd,
     f_tohpe,
-    f_prefix,
+    f_prefix, // retired wire slot 23
     f_todd,
     // provenance
     source,
@@ -156,7 +156,6 @@ struct KnobFrame {
     float pool_size  = 0.0f;
     float population_size = 0.0f; // all generated positive candidates, before pool truncation
     float pool_tohpe = 0.0f;
-    float pool_prefix = 0.0f;
     float pool_todd  = 0.0f;
     float source     = 0.0f;
     float bucket_id  = 0.0f;

@@ -22,7 +22,11 @@ if(POLICY CMP0167)
 endif()
 
 option(BUILD_SHARED_LIBS "Build shared libraries" ON)
-option(BUILD_DEMONSTRATION "Build benchmarks" ON)
+option(BUILD_DEMONSTRATION "Build the file-based demo and benchmarks" OFF)
+option(VARTODD_ENABLE_NPY "Enable NumPy file I/O in the C++ library" OFF)
+if(BUILD_DEMONSTRATION)
+    set(VARTODD_ENABLE_NPY ON)
+endif()
 option(BUILD_PYTHON_BINDINGS "Build Python bindings" ON)
 option(BUILD_EXAMPLES "Build examples" ON)
 

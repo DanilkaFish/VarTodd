@@ -75,19 +75,6 @@ class PyRNG {
     template <class Fn>
     void for_each_capped_bitvector(index_t dim, std::array<index_t, 3> sample_caps, index_t sparse_max_weight,
                                    Fn&& fn);
-    template <class Fn>
-    void for_each_capped_bitvector_regions(index_t full_dim, index_t prefix_dim,
-                                           std::array<index_t, 3> prefix_caps,
-                                           index_t prefix_sparse_max_weight,
-                                           std::array<index_t, 3> full_caps,
-                                           index_t full_sparse_max_weight, Fn&& fn);
-    template <class PrefixFn, class FullFn>
-    void for_each_capped_bitvector_regions(index_t full_dim, index_t prefix_dim,
-                                           std::array<index_t, 3> prefix_caps,
-                                           index_t prefix_sparse_max_weight,
-                                           std::array<index_t, 3> full_caps,
-                                           index_t full_sparse_max_weight, PrefixFn&& prefix_fn, FullFn&& full_fn);
-
     index_t  rand_int(index_t low, index_t high);
     uint64_t rand_u64();
     double   rand_double(double low, double high);
@@ -101,12 +88,6 @@ class PyRNG {
 
   private:
     unsigned __int128 bounded_raw_(unsigned __int128 bound);
-    template <class Fn>
-    void for_each_capped_bitvector_in_region(index_t full_dim, index_t region_dim,
-                                              std::array<index_t, 3> sample_caps,
-                                              index_t sparse_max_weight,
-                                              std::unordered_set<Row, RowHash, RowEq>& seen, Fn&& fn);
-
     std::minstd_rand rng;
 };
 
@@ -114,50 +95,17 @@ template <class Fn>
 void PyRNG::for_each_capped_bitvector(index_t dim, std::array<index_t, 3> sample_caps, index_t sparse_max_weight,
                                       Fn&& fn) {
     std::unordered_set<Row, RowHash, RowEq> seen;
-    for_each_capped_bitvector_in_region(dim, dim, sample_caps, sparse_max_weight, seen, fn);
-}
-
-template <class Fn>
-void PyRNG::for_each_capped_bitvector_regions(index_t full_dim, index_t prefix_dim,
-                                               std::array<index_t, 3> prefix_caps,
-                                               index_t prefix_sparse_max_weight,
-                                               std::array<index_t, 3> full_caps,
-                                               index_t full_sparse_max_weight, Fn&& fn) {
-    for_each_capped_bitvector_regions(full_dim, prefix_dim, prefix_caps, prefix_sparse_max_weight, full_caps,
-                                      full_sparse_max_weight, fn, fn);
-}
-
-template <class PrefixFn, class FullFn>
-void PyRNG::for_each_capped_bitvector_regions(index_t full_dim, index_t prefix_dim,
-                                               std::array<index_t, 3> prefix_caps,
-                                               index_t prefix_sparse_max_weight,
-                                               std::array<index_t, 3> full_caps,
-                                               index_t full_sparse_max_weight, PrefixFn&& prefix_fn,
-                                               FullFn&& full_fn) {
-    std::unordered_set<Row, RowHash, RowEq> seen;
-    for_each_capped_bitvector_in_region(full_dim, std::min(prefix_dim, full_dim), prefix_caps,
-                                        prefix_sparse_max_weight, seen, std::forward<PrefixFn>(prefix_fn));
-    for_each_capped_bitvector_in_region(full_dim, full_dim, full_caps, full_sparse_max_weight, seen,
-                                        std::forward<FullFn>(full_fn));
-}
-
-template <class Fn>
-void PyRNG::for_each_capped_bitvector_in_region(index_t full_dim, index_t region_dim,
-                                                 std::array<index_t, 3> sample_caps,
-                                                 index_t sparse_max_weight,
-                                                 std::unordered_set<Row, RowHash, RowEq>& seen, Fn&& fn) {
-    // Emit unique non-zero full-width coefficient vectors supported on [0, region_dim).
-    if (full_dim == 0 || region_dim == 0)
+    if (dim == 0)
         return;
-    if (full_dim > std::numeric_limits<std::uint32_t>::max())
+    if (dim > std::numeric_limits<std::uint32_t>::max())
         throw std::overflow_error("for_each_capped_bitvector: dimension exceeds 32-bit sampler range");
 
-    const index_t one_hot_count = std::min(sample_caps[0], region_dim);
-    const index_t sparse_high   = std::min(region_dim, std::max<index_t>(2, sparse_max_weight));
+    const index_t one_hot_count = std::min(sample_caps[0], dim);
+    const index_t sparse_high   = std::min(dim, std::max<index_t>(2, sparse_max_weight));
     const index_t sparse_count =
-        (region_dim >= 2) ? detail::sparse_space_bounded(region_dim, 2, sparse_high, sample_caps[1]) : 0;
-    const bool    finite_universe = region_dim < std::numeric_limits<index_t>::digits;
-    const index_t universe        = finite_universe ? (index_t{1} << region_dim) - 1 : 0;
+        (dim >= 2) ? detail::sparse_space_bounded(dim, 2, sparse_high, sample_caps[1]) : 0;
+    const bool    finite_universe = dim < std::numeric_limits<index_t>::digits;
+    const index_t universe        = finite_universe ? (index_t{1} << dim) - 1 : 0;
     // Test the requested budget before clamping the sparse weight classes.
     // Saturation means exhaustive search, even if sparse_max_weight excludes
     // part of the space. The dense phase emits the remaining vectors.
@@ -173,8 +121,7 @@ void PyRNG::for_each_capped_bitvector_in_region(index_t full_dim, index_t region
                                                                   "for_each_capped_bitvector sample count overflow"),
                                         dense_count, "for_each_capped_bitvector sample count overflow");
 
-    Row scratch_bitvec(full_dim);
-    Row region_bitvec(region_dim);
+    Row scratch_bitvec(dim);
     seen.reserve(detail::reserve_twice(std::max<index_t>(16, reserve_count),
                                        "for_each_capped_bitvector reserve overflow"));
 
@@ -194,21 +141,9 @@ void PyRNG::for_each_capped_bitvector_in_region(index_t full_dim, index_t region
 
     auto fill_weight = [&](index_t weight) {
         scratch_bitvec.reset();
-        auto bits = floyd_sample_0n(static_cast<std::uint32_t>(region_dim), weight);
+        auto bits = floyd_sample_0n(static_cast<std::uint32_t>(dim), weight);
         for (auto b : bits)
             scratch_bitvec.set(b);
-    };
-
-    auto fill_dense = [&]() {
-        if (region_dim == full_dim) {
-            sample_bitvector_inplace(scratch_bitvec);
-            return;
-        }
-        sample_bitvector_inplace(region_bitvec);
-        scratch_bitvec.reset();
-        RowCView region_view = region_bitvec.cview();
-        for (auto bit = region_view.find_first(); bit != Row::npos; bit = region_view.find_next(bit))
-            scratch_bitvec.set(bit);
     };
 
     auto random_attempts = [](index_t target) {
@@ -232,7 +167,7 @@ void PyRNG::for_each_capped_bitvector_in_region(index_t full_dim, index_t region
                     scratch_bitvec.set(bit);
                 emitted += emit_unique(scratch_bitvec.cview()) ? 1 : 0;
                 index_t pos = weight;
-                while (pos > 0 && bits[pos - 1] == region_dim - weight + pos - 1)
+                while (pos > 0 && bits[pos - 1] == dim - weight + pos - 1)
                     --pos;
                 if (pos == 0)
                     break;
@@ -250,11 +185,11 @@ void PyRNG::for_each_capped_bitvector_in_region(index_t full_dim, index_t region
         while (emitted < target) {
             // Binary counter with no native-integer dimension limit.
             index_t bit = 0;
-            while (bit < region_dim && scratch_bitvec.test(bit)) {
+            while (bit < dim && scratch_bitvec.test(bit)) {
                 scratch_bitvec.reset(bit);
                 ++bit;
             }
-            if (bit == region_dim)
+            if (bit == dim)
                 break;
             scratch_bitvec.set(bit);
             emitted += emit_unique(scratch_bitvec.cview()) ? 1 : 0;
@@ -263,17 +198,10 @@ void PyRNG::for_each_capped_bitvector_in_region(index_t full_dim, index_t region
     };
 
     if (one_hot_count > 0) {
-        index_t emitted = 0;
-        auto bits = floyd_sample_0n(static_cast<std::uint32_t>(region_dim), one_hot_count);
-        for (auto b : bits) {
+        for (auto bit : floyd_sample_0n(static_cast<std::uint32_t>(dim), one_hot_count)) {
             scratch_bitvec.reset();
-            scratch_bitvec.set(b);
-            emitted += emit_unique(scratch_bitvec.cview()) ? 1 : 0;
-        }
-        for (index_t b = 0; emitted < one_hot_count && b < region_dim; ++b) {
-            scratch_bitvec.reset();
-            scratch_bitvec.set(b);
-            emitted += emit_unique(scratch_bitvec.cview()) ? 1 : 0;
+            scratch_bitvec.set(bit);
+            emit_unique(scratch_bitvec.cview());
         }
     }
 
@@ -290,24 +218,11 @@ void PyRNG::for_each_capped_bitvector_in_region(index_t full_dim, index_t region
 
     sampling_source = "dense";
     index_t dense_target = dense_count;
-    if (finite_universe) {
-        index_t seen_in_region = 0;
-        for (const Row& value : seen) {
-            bool in_region = true;
-            RowCView value_view = value.cview();
-            for (auto bit = value_view.find_first(); bit != Row::npos; bit = value_view.find_next(bit)) {
-                if (bit >= region_dim) {
-                    in_region = false;
-                    break;
-                }
-            }
-            seen_in_region += in_region ? 1 : 0;
-        }
-        dense_target = std::min<index_t>(dense_target, universe > seen_in_region ? universe - seen_in_region : 0);
-    }
+    if (finite_universe)
+        dense_target = std::min<index_t>(dense_target, universe - seen.size());
     index_t emitted = 0;
     for (index_t i = 0; !cover_universe && emitted < dense_target && i < random_attempts(dense_target); ++i) {
-        fill_dense();
+        sample_bitvector_inplace(scratch_bitvec);
         emitted += emit_unique(scratch_bitvec.cview()) ? 1 : 0;
     }
     if (emitted < dense_target)

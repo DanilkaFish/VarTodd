@@ -9,6 +9,7 @@
 #include <cstring>
 #include <ostream>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace todd {
@@ -358,15 +359,28 @@ class Matrix {
     Matrix() = default;
     explicit Matrix(index_t rows, index_t cols);
     Matrix(const Matrix&) = default;
+    Matrix(Matrix&& other) noexcept { *this = std::move(other); }
+    Matrix& operator=(Matrix&& other) noexcept {
+        if (this != &other) {
+            rows_ = std::exchange(other.rows_, 0);
+            cols_ = std::exchange(other.cols_, 0);
+            blocks_per_row_ = std::exchange(other.blocks_per_row_, 0);
+            data_ = std::move(other.data_);
+        }
+        return *this;
+    }
     static Matrix zeros(index_t rows, index_t cols);
     static Matrix identity(index_t n);
     static Matrix from_rows(const std::vector<Row>& rows);
+#ifdef VARTODD_ENABLE_NPY
     static Matrix from_npy(const std::string& npy_path);
     void          save_npy(const std::string& npy_path) const;
+#endif
 
     Matrix& operator=(const Matrix&) = default;
 
     void reset();
+    void resize_zeroed(index_t rows, index_t cols);
     void reserve_rows(index_t rows);
     auto rows() const noexcept -> index_t { return rows_; }
     auto cols() const noexcept -> index_t { return cols_; }

@@ -46,6 +46,24 @@ struct TohpeRedTarget {
     index_t min = 1;
     index_t max = std::numeric_limits<index_t>::max();
 
+    // A fixed permutation per sampled y keeps comparisons transitive and
+    // leaves the coefficient sampler's random stream untouched.
+    std::uint64_t tie_seed = 0;
+    std::uint64_t tie_key(std::uint64_t id) const noexcept {
+        if (!tie_seed) return id;
+        auto x = id + tie_seed;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    }
+    bool key_less(const Row& a, const Row& b) const noexcept {
+        if (tie_seed) {
+            const auto x = tie_key(RowHash{}(a)), y = tie_key(RowHash{}(b));
+            if (x != y) return x < y;
+        }
+        return a < b;
+    }
+
     // 0 inside the band, otherwise the distance to the nearer edge. Sorting
     // ascending on this puts in-band candidates first, then the nearest
     // out-of-band ones.
@@ -144,9 +162,11 @@ class PackedCountStorage {
         if (n == 0 || touched_size_ == 0)
             return;
 
-        n = std::min(n, touched_size_);
         auto* const first = touched_ids_.get();
-        auto* const last = first + touched_size_;
+        auto* last = first + touched_size_;
+        if (parity_)
+            last = std::partition(first, last, [this](auto id) { return count_of_(id) != 0; });
+        n = std::min(n, static_cast<std::size_t>(last - first));
         // Rank by distance to the target band first, then by reduction, then by
         // id. With an unbounded band every distance is 0 and this degenerates
         // to the original reduction ordering, so the default path is unchanged.
@@ -157,9 +177,9 @@ class PackedCountStorage {
             const index_t dist_b  = target.distance(count_b);
             if (dist_a != dist_b)
                 return dist_a < dist_b;
-            return count_a != count_b ? count_a > count_b : a < b;
+            return count_a != count_b ? count_a > count_b : target.tie_key(a) < target.tie_key(b);
         };
-        if (n < touched_size_) {
+        if (first + n < last) {
             std::ranges::nth_element(first, first + n, last, better);
         }
         std::ranges::sort(first, first + n, better);
@@ -296,10 +316,12 @@ class CompactCountStorage {
         if (n == 0 || touched_size_ == 0)
             return;
 
-        n = std::min(n, touched_size_);
         auto* const first = selection_positions_.get();
-        auto* const last = first + touched_size_;
+        auto* last = first + touched_size_;
         std::iota(first, last, std::uint32_t{0});
+        if (parity_)
+            last = std::partition(first, last, [this](auto pos) { return counts_[pos] != 0; });
+        n = std::min(n, static_cast<std::size_t>(last - first));
         // See the note on the other storage: distance to the band first, then
         // reduction, then id, so an unbounded band reproduces the old order.
         const auto better = [this, &target](std::uint32_t a, std::uint32_t b) {
@@ -309,9 +331,9 @@ class CompactCountStorage {
             const index_t dist_b  = target.distance(static_cast<index_t>(count_b));
             if (dist_a != dist_b)
                 return dist_a < dist_b;
-            return count_a != count_b ? count_a > count_b : pos_to_id_[a] < pos_to_id_[b];
+            return count_a != count_b ? count_a > count_b : target.tie_key(pos_to_id_[a]) < target.tie_key(pos_to_id_[b]);
         };
-        if (n < touched_size_) {
+        if (first + n < last) {
             std::ranges::nth_element(first, first + n, last, better);
         }
         std::ranges::sort(first, first + n, better);
@@ -445,6 +467,10 @@ class MatrixWithData {
   public:
     explicit MatrixWithData(Matrix P, bool build_full_todd = true, int lazy_mode = 0);
 
+    // For an iteration known to need both bases and the materialized index.
+    // Only recycle the previous worker-local instance after its last user leaves.
+    static std::shared_ptr<MatrixWithData> for_full_todd(const Matrix& input);
+
     const ToddIndex& index() const;
     bool has_index() const noexcept { return index_.has_value(); }
     int lazy_mode() const noexcept { return lazy_mode_; }
@@ -474,9 +500,11 @@ class MatrixWithData {
     };
 
     const FullToddData& full_todd() const;
+    bool                can_build_full_todd() const noexcept { return can_build_full_todd_; }
     bool                full_todd_ready() const noexcept { return full_todd_.has_value(); }
 
   private:
+    MatrixWithData() = default;
     Matrix                              P_;
     Matrix                              tohpe_basis_;
     mutable std::optional<ToddIndex> index_;
@@ -536,8 +564,8 @@ class ToddWitness final : public Witness {
 
 class NullSpace {
   public:
-    NullSpace(std::shared_ptr<MatrixWithData> M, std::unique_ptr<Witness>&& w, index_t tohpe_prefix_size = 0)
-        : M_{std::move(M)}, w_{std::move(w)}, tohpe_prefix_size_{tohpe_prefix_size} {}
+    NullSpace(std::shared_ptr<MatrixWithData> M, std::unique_ptr<Witness>&& w)
+        : M_{std::move(M)}, w_{std::move(w)} {}
 
     Matrix        apply(RowCView y) const;
     Matrix        apply(RowCView y, std::vector<std::uint8_t>& scratch_killed) const;
@@ -546,17 +574,14 @@ class NullSpace {
     const Matrix& basis() const noexcept { return w_->get_Y(); }
     const Matrix& P() const noexcept { return M_->P(); }
     const auto    vector() const noexcept { return w_->vector(); }
-    index_t       tohpe_prefix_size() const noexcept { return tohpe_prefix_size_; }
+    const Row&    vector_ref() const & noexcept { return w_->vector(); }
+    const Row&    vector_ref() const && = delete;
+    index_t bucket_size() const noexcept {
+        return w_->get_pairs().size() + (w_->get_special() != k_single_sentinel<index_t>());
+    }
 
     NullSpace(NullSpace&&) noexcept = default;
-    NullSpace& operator=(NullSpace&& other) noexcept {
-        if (this != &other) {
-            M_ = std::move(other.M_);
-            w_ = std::move(other.w_);
-            tohpe_prefix_size_ = other.tohpe_prefix_size_;
-        }
-        return *this;
-    }
+    NullSpace& operator=(NullSpace&&) noexcept = default;
 
     NullSpace(const NullSpace&)            = delete;
     NullSpace& operator=(const NullSpace&) = delete;
@@ -564,7 +589,6 @@ class NullSpace {
   private:
     std::shared_ptr<MatrixWithData> M_;
     std::unique_ptr<Witness>        w_;
-    index_t                          tohpe_prefix_size_ = 0;
 };
 
 class TohpeGenerator {
@@ -607,31 +631,37 @@ class TohpeGenerator {
     mutable std::vector<TohpeZInfo>         scratch_z_infos_;
 };
 
-enum class SolutionBasisRequest : std::uint8_t {
-    TohpeOnly,
-    ToddOnly,
-    Both,
-};
-
 class FullToddGenerator {
   public:
     explicit FullToddGenerator(std::shared_ptr<MatrixWithData> M);
-    auto solution_basis(RowCView z, const SumEntry* ptr, index_t len, SolutionBasisRequest request) const
-        -> GeneratedSolutionBasis;
+
+    struct Bucket {
+        std::optional<NullSpace> space;
+        SumEntry first{0};
+        index_t dim = 0;
+        bool screened = false;
+        bool skipped = false;
+    };
+    // Only indexed buckets supply the matching, complete entries required
+    // by the rank shortcut. Direct kernel calls retain the general solver.
+    Bucket make_bucket(std::uint32_t id, bool skip_tohpe_only);
     auto make(RowCView z) const -> NullSpace;
     auto make(RowCView z, const SumEntry* ptr, index_t len) const -> NullSpace;
-    auto make(RowCView z, const SumEntry* ptr, index_t len, SolutionBasisRequest request) const -> NullSpace;
-    auto make_tohpe_prefix(RowCView z, const SumEntry* ptr, index_t len) const -> NullSpace;
     auto make(index_t row) const -> NullSpace;
     auto make(index_t row1, index_t row2) const -> NullSpace;
-    auto full_todd_kernel(RowCView z) const -> GeneratedSolutionBasis;
-    auto full_todd_kernel(RowCView z, const SumEntry* ptr, index_t len) const -> GeneratedSolutionBasis;
-    auto tohpe_prefix_kernel(RowCView z, const SumEntry* ptr, index_t len) const -> GeneratedSolutionBasis;
+    auto full_todd_kernel(RowCView z, const SumEntry* ptr, index_t len) const -> Matrix;
 
     const Matrix& P() const noexcept { return M_->P(); }
 
   private:
+    Matrix solve_(RowCView z, const SumEntry* ptr, index_t len, detail::ToddSolveWorkspace& work) const;
+    bool certified_tohpe_only_(RowCView z, index_t len);
     std::shared_ptr<MatrixWithData> M_;
+    detail::ToddSolveWorkspace work_;
+    std::vector<SumEntry> entries_;
+    index_t eligible_ = 0;
+    std::vector<std::uint64_t> projection64_;
+    std::vector<unsigned __int128> projection128_;
 };
 
 } // namespace todd

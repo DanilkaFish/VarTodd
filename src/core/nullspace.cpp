@@ -164,15 +164,26 @@ static auto build_tohpe_basis_precompute(const Matrix& P) -> Matrix {
 }
 
 // Build both TOHPE and full-TODD data from one elimination pass over L(P).
-static auto build_matrix_with_data_precompute(const Matrix& P)
-    -> std::pair<Matrix, MatrixWithData::FullToddData> {
+static Matrix build_matrix_with_data_precompute(const Matrix& P, MatrixWithData::FullToddData& out) {
     if (P.rows() == 0) {
-        return {Matrix(0, 0), MatrixWithData::FullToddData{}};
+        out = {};
+        return Matrix(0, 0);
     }
 
-    Matrix   L = L_expansion(P);
-    Matrix   Y = Matrix::identity(P.rows());
-    PivotMap pivots;
+    struct EliminationScratch {
+        Matrix L, Y;
+        PivotMap pivots;
+        std::vector<index_t> pivot_rows;
+    };
+    static thread_local EliminationScratch worker;
+    EliminationScratch transient;
+    // Bound retained scratch even for very wide or tall outliers.
+    auto& work = P.rows() <= 4096 && P.cols() <= 256 ? worker : transient;
+    auto& [L, Y, pivots, pivot_source_rows] = work;
+    L_expansion_into(P, L);
+    Y.resize_zeroed(P.rows(), P.rows());
+    for (index_t i = 0; i < P.rows(); ++i)
+        Y[i].set(i);
     pivots.reset(L.cols());
     gauss_elimination_inplace_rref(L, Y, pivots);
 
@@ -182,12 +193,11 @@ static auto build_matrix_with_data_precompute(const Matrix& P)
     assert(rows_are_linearly_independent(tohpe_basis));
 #endif
 
-    MatrixWithData::FullToddData out;
     const index_t                n         = P.cols();
     const index_t                full_cols = L.cols();
 
     out.pivot_row_of_col.assign(static_cast<std::size_t>(full_cols), MatrixWithData::FullToddData::npos);
-    std::vector<index_t> pivot_source_rows;
+    pivot_source_rows.clear();
     pivot_source_rows.reserve(pivots.size());
     for (index_t pivot_col = 0; pivot_col < full_cols; ++pivot_col) {
         auto row = pivots.get(pivot_col);
@@ -227,8 +237,9 @@ static auto build_matrix_with_data_precompute(const Matrix& P)
     }
     out.nonpiv_cols = nonpiv_cols;
 
-    Matrix LY_nonpivot(static_cast<index_t>(pivot_source_rows.size()),
-                       checked_index_add(nonpiv_cols, P.rows(), "FullToddData matrix width overflow"));
+    auto& LY_nonpivot = out.LY_nonpivot;
+    LY_nonpivot.resize_zeroed(static_cast<index_t>(pivot_source_rows.size()),
+                              checked_index_add(nonpiv_cols, P.rows(), "FullToddData matrix width overflow"));
     for (index_t r = 0; r < LY_nonpivot.rows(); ++r) {
         auto       dst = LY_nonpivot[r];
         const auto lr  = L[pivot_source_rows[static_cast<std::size_t>(r)]];
@@ -244,8 +255,7 @@ static auto build_matrix_with_data_precompute(const Matrix& P)
             or_shifted(dst, nonpiv_cols, yr);
         }
     }
-    out.LY_nonpivot = std::move(LY_nonpivot);
-    return {std::move(tohpe_basis), std::move(out)};
+    return tohpe_basis;
 }
 
 static void or_shifted(RowView dst, index_t offset, RowCView src) noexcept {
@@ -304,6 +314,32 @@ MatrixWithData::MatrixWithData(Matrix P, bool build_full_todd, int lazy_mode)
 #endif
 }
 
+std::shared_ptr<MatrixWithData> MatrixWithData::for_full_todd(const Matrix& input) {
+    // Never overwrite a matrix still held by a generator or a caller. Take
+    // the slot out of circulation until the entire rebuild has succeeded.
+    static thread_local std::shared_ptr<MatrixWithData> slot;
+    auto data = slot.use_count() == 1 ? std::move(slot)
+                                      : std::shared_ptr<MatrixWithData>(new MatrixWithData);
+    data->row_bucket_calls = data->source_cache_hits = 0;
+    data->topk_cache_entries = data->topk_cache_bytes = 0;
+    data->candidate_seconds = data->bucket_seconds = 0;
+    data->P_ = input;
+    data->can_build_full_todd_ = true;
+    if (!data->full_todd_)
+        data->full_todd_.emplace();
+    data->tohpe_basis_ = build_matrix_with_data_precompute(data->P_, *data->full_todd_);
+    if (data->index_)
+        data->index_->rebuild_();
+    else
+        data->index_.emplace(data->P_);
+
+    // Keep only one ordinary-sized index per worker. A large outlier is
+    // released as soon as this iteration finishes.
+    if (input.cols() <= 256 && data->index_->storage_bytes() <= (64u << 20))
+        slot = data;
+    return data;
+}
+
 const ToddIndex& MatrixWithData::index() const {
     if (!index_) index_.emplace(P_);
     return *index_;
@@ -345,11 +381,10 @@ const MatrixWithData::FullToddData& MatrixWithData::full_todd() const {
     if (!can_build_full_todd_)
         throw std::runtime_error("MatrixWithData was constructed without full TODD data");
     if (!full_todd_) {
-        auto precomputed = build_matrix_with_data_precompute(P_);
-#ifndef NDEBUG
-        assert(precomputed.first == tohpe_basis_);
-#endif
-        full_todd_ = std::move(precomputed.second);
+        FullToddData precomputed;
+        [[maybe_unused]] auto basis = build_matrix_with_data_precompute(P_, precomputed);
+        assert(basis == tohpe_basis_);
+        full_todd_ = std::move(precomputed);
     }
     return *full_todd_;
 }
@@ -648,7 +683,7 @@ void TohpeGenerator::best_z_n_details_into(RowCView y, index_t num_samples,
             const auto da = target.distance(a.reduction), db = target.distance(b.reduction);
             if (da != db) return da < db;
             if (a.reduction != b.reduction) return a.reduction > b.reduction;
-            return a.bucket_id < b.bucket_id;
+            return target.tie_key(a.bucket_id) < target.tie_key(b.bucket_id);
         };
         const auto count = std::min<std::size_t>(num_samples, scratch_out.size());
         if (count < scratch_out.size()) {
@@ -746,13 +781,14 @@ void TohpeGenerator::lazy_best_z_(RowCView y, index_t n, std::vector<TohpeZInfo>
         std::vector<Pair> best;
         auto better = [&](const Pair& a, const Pair& b) {
             auto da = target.distance(a.second), db = target.distance(b.second);
-            return da != db ? da < db : a.second != b.second ? a.second > b.second : a.first < b.first;
+            return da != db ? da < db : a.second != b.second ? a.second > b.second : target.key_less(a.first, b.first);
         };
         for (const auto& [key, count] : counts) {
+            if (count == 0) continue;
             if (best.size() >= n) {
                 auto da = target.distance(count), db = target.distance(best.front().second);
                 if (da > db || (da == db && (count < best.front().second ||
-                    (count == best.front().second && !(key < best.front().first))))) continue;
+                    (count == best.front().second && !target.key_less(key, best.front().first))))) continue;
             }
             Pair item{key, count};
             if (best.size() < n) { best.push_back(std::move(item)); std::push_heap(best.begin(), best.end(), better); }
@@ -845,11 +881,13 @@ void TohpeGenerator::fingerprint_best_(RowCView y, index_t n, std::vector<TohpeZ
         auto dx=target.distance(x.count),dv=target.distance(v.count);
         if(dx!=dv)return dx<dv;
         if(x.count!=v.count)return x.count>v.count;
+        if(target.tie_seed)return target.tie_key(a)<target.tie_key(b);
         for(index_t k=0;k<blocks;++k){auto wx=word(x.a,x.b,k),wv=word(v.a,v.b,k);if(wx!=wv)return wx<wv;}
         return false;
     };
     std::vector<uint32_t> best;
     for (uint32_t i=0;i<lazy_buckets_.size();++i) {
+        if (lazy_buckets_[i].count == 0) continue;
         if(best.size()<n){best.push_back(i);std::push_heap(best.begin(),best.end(),better);}
         else if(better(i,best.front())){std::pop_heap(best.begin(),best.end(),better);best.back()=i;std::push_heap(best.begin(),best.end(),better);}
     }
@@ -861,29 +899,158 @@ void TohpeGenerator::fingerprint_best_(RowCView y, index_t n, std::vector<TohpeZ
 
 FullToddGenerator::FullToddGenerator(std::shared_ptr<MatrixWithData> M) : M_{std::move(M)} {}
 
-GeneratedSolutionBasis FullToddGenerator::tohpe_prefix_kernel(RowCView z, const SumEntry* ptr, index_t len) const {
-    (void)z;
-    static thread_local PivotMap pivY;
-    Matrix basis = detail::build_transformed_tohpe_prefix(M_->tohpe_basis(), ptr, len, pivY, M_->P().rows());
-    const index_t prefix_size = basis.rows();
-    return {std::move(basis), prefix_size};
+namespace {
+
+// Project expanded coordinates modulo span(L(P)) into one or two words.
+// Only the nonpivot block participates. The y payload must never enter the
+// rank test. The fixed local stream is independent of the policy's RNG.
+template<class Word>
+std::vector<Word> gamma_projection(const MatrixWithData::FullToddData& ft, index_t n) {
+    std::mt19937_64 rng(4874);
+    std::vector<Word> columns(ft.nonpiv_cols);
+    for (auto& v : columns) {
+        v = rng();
+        if constexpr (sizeof(Word) > 8) v |= Word(rng()) << 64;
+    }
+    std::vector<Word> table(n * n);
+    const auto blocks = ceil_div64(ft.nonpiv_cols);
+    const auto tail = tail_mask_bits(ft.nonpiv_cols);
+    for (index_t i = 0; i < n; ++i) {
+        for (index_t j = 0; j < i; ++j) {
+            const auto col = ft.offset[i] + j;
+            const auto pivot = ft.pivot_row_of_col[col];
+            Word v = 0;
+            if (pivot == MatrixWithData::FullToddData::npos) {
+                v = columns[ft.nonpivot_index[col]];
+            } else {
+                const auto row = ft.LY_nonpivot[pivot];
+                // Iterate set bits one word at a time. The last word can
+                // also contain y payload bits, which must not affect rank.
+                for (index_t b = 0; b < blocks; ++b) {
+                    auto bits = row.data()[b];
+                    if (b + 1 == blocks) bits &= tail;
+                    while (bits) {
+                        v ^= columns[64 * b + std::countr_zero(bits)];
+                        bits &= bits - 1;
+                    }
+                }
+            }
+            table[i * n + j] = table[j * n + i] = v;
+        }
+    }
+    return table;
 }
 
-GeneratedSolutionBasis FullToddGenerator::solution_basis(RowCView z, const SumEntry* ptr, index_t len,
-                                                          SolutionBasisRequest request) const {
-    if (request == SolutionBasisRequest::TohpeOnly)
-        return tohpe_prefix_kernel(z, ptr, len);
-    return full_todd_kernel(z, ptr, len);
+template<class Word>
+bool gamma_rank_reached(RowCView z, index_t len, const MatrixWithData::FullToddData& ft,
+                        std::vector<Word>& table) {
+    constexpr index_t bits = 8 * sizeof(Word);
+    const auto n = z.size();
+    assert(n <= bits && len >= 1 && len <= 2);
+    if (table.empty()) table = gamma_projection<Word>(ft, n);
+    Word sums[bits]{}, pivots[bits]{};
+    const auto skip = z.find_first();
+    for (auto s = skip; s < n; s = z.find_next(s)) {
+        const auto* row = table.data() + s * n;
+        for (index_t j = 0; j < n; ++j) sums[j] ^= row[j];
+    }
+    // B(z,z) = 0 lets us omit one row with nonzero coefficient in z.
+    index_t allowed_dependencies = len - 1;
+    for (index_t j = 0; j < n; ++j) {
+        if (j == skip) continue;
+        Word v = sums[j];
+        while (v) {
+            auto k = std::countr_zero(std::uint64_t(v));
+            if constexpr (sizeof(Word) > 8) {
+                if (k == 64) k += std::countr_zero(std::uint64_t(v >> 64));
+            }
+            if (!pivots[k]) {
+                pivots[k] = v;
+                break;
+            }
+            v ^= pivots[k];
+        }
+        if (!v) {
+            if (!allowed_dependencies) return false;
+            --allowed_dependencies;
+        }
+    }
+    return true;
 }
 
-GeneratedSolutionBasis FullToddGenerator::full_todd_kernel(RowCView z, const SumEntry* ptr, index_t len) const {
+} // namespace
+
+bool FullToddGenerator::certified_tohpe_only_(RowCView z, index_t len) {
+    const auto n = z.size();
+    // The certificate depends on the projected rank, independently of
+    // how many TOHPE vectors precede the TODD solutions.
+    if (n < 16 || n > 120 || len == 0 || len > 2 || !M_->has_canonical_rows() || z.none())
+        return false;
+    // Amortize projection setup over long scans.
+    if (++eligible_ <= 32) return false;
+    const auto& ft = M_->full_todd();
+    if (ft.nonpiv_cols < n - len) return false;
+
+    // Let B(p,z) = L(p+z) + L(p) + L(z). Modulo span(L(P)), each
+    // bucket pair {p,p+z} gives B(p,z) = L(z), including p=0 for a
+    // singleton. Thus L(z) adds no rank. B(z,z)=0, and for two disjoint
+    // pairs B(p+q,z)=0 with p+q independent of z. Gamma rank <= n-len.
+    // Reaching this bound after a linear projection proves equality. All
+    // dependencies then come from these relations, whose payloads are
+    // endpoint flips (killed by apply_solution_transform) modulo TOHPE.
+    // A projection collision can only force a full solve.
+    return n <= 60 ? gamma_rank_reached(z, len, ft, projection64_)
+                   : gamma_rank_reached(z, len, ft, projection128_);
+}
+
+FullToddGenerator::Bucket FullToddGenerator::make_bucket(std::uint32_t id, bool skip_tohpe_only) {
+    Bucket result;
+    const auto& index = M_->index();
+    if (!index.materialize_bucket(id, entries_) || entries_.empty()) return result;
+    result.first = entries_.front();
+    auto z = index.key_of(id);
+    const auto* ptr = entries_.data();
+    const auto len = entries_.size();
+    result.screened = certified_tohpe_only_(z, len);
+    Matrix basis;
+    if (result.screened) {
+        // For one or two disjoint entries the endpoint flips are independent
+        // under L (their difference is B(p+q,z) != 0). The transform is
+        // therefore injective on TOHPE and its dimension is already known.
+        result.dim = M_->tohpe_basis().rows();
+        result.skipped = skip_tohpe_only;
+        if (result.dim && !result.skipped)
+            basis = detail::build_transformed_tohpe_basis(M_->tohpe_basis(), ptr, len, work_.pivY, P().rows());
+    } else {
+        basis = solve_(z, ptr, len, work_);
+        result.dim = basis.rows();
+        result.skipped = skip_tohpe_only && result.dim == work_.tohpe_dim;
+    }
+    if (result.dim && !result.skipped) {
+        assert(result.dim == basis.rows());
+#ifndef NDEBUG
+        assert(rows_are_linearly_independent(basis));
+#endif
+        result.space.emplace(M_, std::make_unique<ToddWitness>(M_, std::move(z), ptr, len, std::move(basis)));
+    }
+    return result;
+}
+
+Matrix FullToddGenerator::full_todd_kernel(RowCView z, const SumEntry* ptr, index_t len) const {
+    detail::ToddSolveWorkspace work;
+    return solve_(z, ptr, len, work);
+}
+
+Matrix FullToddGenerator::solve_(RowCView z, const SumEntry* ptr, index_t len,
+                                 detail::ToddSolveWorkspace& work) const {
     const auto&   ft         = M_->full_todd();
     const index_t n          = z.size();
     const index_t total_cols = checked_index_add(ft.nonpiv_cols, M_->P().rows(),
                                                  "full_todd_kernel column count overflow");
 
-    std::vector<index_t> S;
-    S.reserve(static_cast<std::size_t>(z.count()));
+    auto& S = work.support;
+    S.clear();
+    S.reserve(n);
     for (auto i = z.find_first(); i != RowCView::npos; i = z.find_next(i)) {
         S.push_back(static_cast<index_t>(i));
     }
@@ -920,7 +1087,7 @@ GeneratedSolutionBasis FullToddGenerator::full_todd_kernel(RowCView z, const Sum
     };
 
     return solve_and_build_solution_basis_generated(checked_index_add(n, 1, "full_todd_kernel row count overflow"),
-                                                    total_cols, ft.nonpiv_cols, M_->tohpe_basis(), ptr, len, fill_row);
+                                                    total_cols, ft.nonpiv_cols, M_->tohpe_basis(), ptr, len, fill_row, work);
 }
 
 NullSpace FullToddGenerator::make(RowCView z) const {
@@ -930,35 +1097,18 @@ NullSpace FullToddGenerator::make(RowCView z) const {
 }
 
 NullSpace FullToddGenerator::make(RowCView z, const SumEntry* ptr, index_t len) const {
-    return make(z, ptr, len, SolutionBasisRequest::ToddOnly);
-}
-
-NullSpace FullToddGenerator::make(RowCView z, const SumEntry* ptr, index_t len, SolutionBasisRequest request) const {
-    auto generated = solution_basis(z, ptr, len, request);
+    auto basis = full_todd_kernel(z, ptr, len);
 #ifndef NDEBUG
-    assert(rows_are_linearly_independent(generated.basis));
+    assert(rows_are_linearly_independent(basis));
 #endif
-    return NullSpace(M_, std::make_unique<ToddWitness>(M_, Row(z), ptr, len, std::move(generated.basis)),
-                     generated.tohpe_prefix_size);
-}
-
-NullSpace FullToddGenerator::make_tohpe_prefix(RowCView z, const SumEntry* ptr, index_t len) const {
-    return make(z, ptr, len, SolutionBasisRequest::TohpeOnly);
+    return NullSpace(M_, std::make_unique<ToddWitness>(M_, Row(z), ptr, len, std::move(basis)));
 }
 
 NullSpace FullToddGenerator::make(index_t row) const {
     Row                   z = M_->P()[row];
     std::vector<SumEntry> entries;
     M_->index().materialize_bucket(M_->index().single_id()[static_cast<std::size_t>(row)], entries);
-    const auto len = static_cast<index_t>(entries.size());
-    auto generated = full_todd_kernel(z, entries.data(), len);
-#ifndef NDEBUG
-    assert(rows_are_linearly_independent(generated.basis));
-#endif
-    return NullSpace(M_,
-                     std::make_unique<ToddWitness>(M_, std::move(z), entries.data(), len,
-                                                    std::move(generated.basis)),
-                     generated.tohpe_prefix_size);
+    return make(z.cview(), entries.data(), static_cast<index_t>(entries.size()));
 }
 
 NullSpace FullToddGenerator::make(index_t row1, index_t row2) const {
@@ -966,15 +1116,7 @@ NullSpace FullToddGenerator::make(index_t row1, index_t row2) const {
     z ^= M_->P()[row2];
     std::vector<SumEntry> entries;
     M_->index().materialize_bucket(M_->index().pair_bucket_id(row1, row2), entries);
-    const auto len = static_cast<index_t>(entries.size());
-    auto generated = full_todd_kernel(z, entries.data(), len);
-#ifndef NDEBUG
-    assert(rows_are_linearly_independent(generated.basis));
-#endif
-    return NullSpace(M_,
-                     std::make_unique<ToddWitness>(M_, std::move(z), entries.data(), len,
-                                                    std::move(generated.basis)),
-                     generated.tohpe_prefix_size);
+    return make(z.cview(), entries.data(), static_cast<index_t>(entries.size()));
 }
 
 } // namespace todd
