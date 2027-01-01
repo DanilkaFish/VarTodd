@@ -421,6 +421,41 @@ void PyRNG::sample_bitvector_inplace(Row& r) {
         }
     } while (r.none());
 }
+// Finalist scoring needs only the left nullity of L(P). Eliminate in place,
+// keeping pivot pointers into the expansion and omitting the y transform.
+index_t get_tohpe_dim(const Matrix& P) {
+    if (!P.rows() || !P.cols()) return P.rows();
+    struct RankScratch {
+        Matrix expanded;
+        std::vector<const std::uint64_t*> pivots;
+    };
+    static thread_local RankScratch worker;
+    RankScratch transient;
+    auto& [expanded, pivots] = P.rows() <= 4096 && P.cols() <= 128 ? worker : transient;
+    L_expansion_into(P, expanded);
+    pivots.assign(expanded.cols(), nullptr);
+    index_t dependencies = 0;
+    for (index_t i = 0; i < expanded.rows(); ++i) {
+        auto row = expanded[i];
+        auto* words = row.data();
+        index_t k = 0;
+        while (k < row.blocks()) {
+            if (!words[k]) {
+                ++k;
+                continue;
+            }
+            auto& pivot = pivots[64 * k + std::countr_zero(words[k])];
+            if (!pivot) {
+                pivot = words;
+                break;
+            }
+            xor_rows(words + k, pivot + k, row.blocks() - k);
+        }
+        dependencies += k == row.blocks();
+    }
+    return dependencies;
+}
+
 Matrix get_tohpe_basis(const Matrix& P) {
     return row_dependency_basis(L_expansion(P));
 }

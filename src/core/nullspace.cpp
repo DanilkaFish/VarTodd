@@ -899,14 +899,158 @@ void TohpeGenerator::fingerprint_best_(RowCView y, index_t n, std::vector<TohpeZ
 
 FullToddGenerator::FullToddGenerator(std::shared_ptr<MatrixWithData> M) : M_{std::move(M)} {}
 
+namespace {
+
+// Project expanded coordinates modulo span(L(P)) into one or two words.
+// Only the nonpivot block participates. The y payload must never enter the
+// rank test. The fixed local stream is independent of the policy's RNG.
+template<class Word>
+std::vector<Word> gamma_projection(const MatrixWithData::FullToddData& ft, index_t n) {
+    std::mt19937_64 rng(4874);
+    std::vector<Word> columns(ft.nonpiv_cols);
+    for (auto& v : columns) {
+        v = rng();
+        if constexpr (sizeof(Word) > 8) v |= Word(rng()) << 64;
+    }
+    std::vector<Word> table(n * n);
+    const auto blocks = ceil_div64(ft.nonpiv_cols);
+    const auto tail = tail_mask_bits(ft.nonpiv_cols);
+    for (index_t i = 0; i < n; ++i) {
+        for (index_t j = 0; j < i; ++j) {
+            const auto col = ft.offset[i] + j;
+            const auto pivot = ft.pivot_row_of_col[col];
+            Word v = 0;
+            if (pivot == MatrixWithData::FullToddData::npos) {
+                v = columns[ft.nonpivot_index[col]];
+            } else {
+                const auto row = ft.LY_nonpivot[pivot];
+                // Iterate set bits one word at a time. The last word can
+                // also contain y payload bits, which must not affect rank.
+                for (index_t b = 0; b < blocks; ++b) {
+                    auto bits = row.data()[b];
+                    if (b + 1 == blocks) bits &= tail;
+                    while (bits) {
+                        v ^= columns[64 * b + std::countr_zero(bits)];
+                        bits &= bits - 1;
+                    }
+                }
+            }
+            table[i * n + j] = table[j * n + i] = v;
+        }
+    }
+    return table;
+}
+
+template<class Word>
+bool gamma_rank_reached(RowCView z, index_t len, const MatrixWithData::FullToddData& ft,
+                        std::vector<Word>& table) {
+    constexpr index_t bits = 8 * sizeof(Word);
+    const auto n = z.size();
+    assert(n <= bits && len >= 1 && len <= 2);
+    if (table.empty()) table = gamma_projection<Word>(ft, n);
+    Word sums[bits]{}, pivots[bits]{};
+    const auto skip = z.find_first();
+    for (auto s = skip; s < n; s = z.find_next(s)) {
+        const auto* row = table.data() + s * n;
+        for (index_t j = 0; j < n; ++j) sums[j] ^= row[j];
+    }
+    // B(z,z) = 0 lets us omit one row with nonzero coefficient in z.
+    index_t allowed_dependencies = len - 1;
+    for (index_t j = 0; j < n; ++j) {
+        if (j == skip) continue;
+        Word v = sums[j];
+        while (v) {
+            auto k = std::countr_zero(std::uint64_t(v));
+            if constexpr (sizeof(Word) > 8) {
+                if (k == 64) k += std::countr_zero(std::uint64_t(v >> 64));
+            }
+            if (!pivots[k]) {
+                pivots[k] = v;
+                break;
+            }
+            v ^= pivots[k];
+        }
+        if (!v) {
+            if (!allowed_dependencies) return false;
+            --allowed_dependencies;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool FullToddGenerator::certified_tohpe_only_(RowCView z, index_t len) {
+    const auto n = z.size();
+    // The certificate depends on the projected rank, independently of
+    // how many TOHPE vectors precede the TODD solutions.
+    if (n < 16 || n > 120 || len == 0 || len > 2 || !M_->has_canonical_rows() || z.none())
+        return false;
+    // Amortize projection setup over long scans.
+    if (++eligible_ <= 32) return false;
+    const auto& ft = M_->full_todd();
+    if (ft.nonpiv_cols < n - len) return false;
+
+    // Let B(p,z) = L(p+z) + L(p) + L(z). Modulo span(L(P)), each
+    // bucket pair {p,p+z} gives B(p,z) = L(z), including p=0 for a
+    // singleton. Thus L(z) adds no rank. B(z,z)=0, and for two disjoint
+    // pairs B(p+q,z)=0 with p+q independent of z. Gamma rank <= n-len.
+    // Reaching this bound after a linear projection proves equality. All
+    // dependencies then come from these relations, whose payloads are
+    // endpoint flips (killed by apply_solution_transform) modulo TOHPE.
+    // A projection collision can only force a full solve.
+    return n <= 60 ? gamma_rank_reached(z, len, ft, projection64_)
+                   : gamma_rank_reached(z, len, ft, projection128_);
+}
+
+FullToddGenerator::Bucket FullToddGenerator::make_bucket(std::uint32_t id, bool skip_tohpe_only) {
+    Bucket result;
+    const auto& index = M_->index();
+    if (!index.materialize_bucket(id, entries_) || entries_.empty()) return result;
+    result.first = entries_.front();
+    auto z = index.key_of(id);
+    const auto* ptr = entries_.data();
+    const auto len = entries_.size();
+    result.screened = certified_tohpe_only_(z, len);
+    Matrix basis;
+    if (result.screened) {
+        // For one or two disjoint entries the endpoint flips are independent
+        // under L (their difference is B(p+q,z) != 0). The transform is
+        // therefore injective on TOHPE and its dimension is already known.
+        result.dim = M_->tohpe_basis().rows();
+        result.skipped = skip_tohpe_only;
+        if (result.dim && !result.skipped)
+            basis = detail::build_transformed_tohpe_basis(M_->tohpe_basis(), ptr, len, work_.pivY, P().rows());
+    } else {
+        basis = solve_(z, ptr, len, work_);
+        result.dim = basis.rows();
+        result.skipped = skip_tohpe_only && result.dim == work_.tohpe_dim;
+    }
+    if (result.dim && !result.skipped) {
+        assert(result.dim == basis.rows());
+#ifndef NDEBUG
+        assert(rows_are_linearly_independent(basis));
+#endif
+        result.space.emplace(M_, std::make_unique<ToddWitness>(M_, std::move(z), ptr, len, std::move(basis)));
+    }
+    return result;
+}
+
 Matrix FullToddGenerator::full_todd_kernel(RowCView z, const SumEntry* ptr, index_t len) const {
+    detail::ToddSolveWorkspace work;
+    return solve_(z, ptr, len, work);
+}
+
+Matrix FullToddGenerator::solve_(RowCView z, const SumEntry* ptr, index_t len,
+                                 detail::ToddSolveWorkspace& work) const {
     const auto&   ft         = M_->full_todd();
     const index_t n          = z.size();
     const index_t total_cols = checked_index_add(ft.nonpiv_cols, M_->P().rows(),
                                                  "full_todd_kernel column count overflow");
 
-    std::vector<index_t> S;
-    S.reserve(static_cast<std::size_t>(z.count()));
+    auto& S = work.support;
+    S.clear();
+    S.reserve(n);
     for (auto i = z.find_first(); i != RowCView::npos; i = z.find_next(i)) {
         S.push_back(static_cast<index_t>(i));
     }
@@ -943,7 +1087,7 @@ Matrix FullToddGenerator::full_todd_kernel(RowCView z, const SumEntry* ptr, inde
     };
 
     return solve_and_build_solution_basis_generated(checked_index_add(n, 1, "full_todd_kernel row count overflow"),
-                                                    total_cols, ft.nonpiv_cols, M_->tohpe_basis(), ptr, len, fill_row);
+                                                    total_cols, ft.nonpiv_cols, M_->tohpe_basis(), ptr, len, fill_row, work);
 }
 
 NullSpace FullToddGenerator::make(RowCView z) const {

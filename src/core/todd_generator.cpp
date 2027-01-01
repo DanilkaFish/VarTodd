@@ -67,12 +67,16 @@ template <class Score> class TopKPool {
         return key;
     }
 
+    template <class Consume>
+    void drain(Consume&& consume) {
+        for (auto& n : heap_) consume(std::move(n.cand));
+        heap_.clear();
+    }
+
     std::vector<Candidate> release_unsorted() {
         std::vector<Candidate> out;
         out.reserve(heap_.size());
-        for (auto& n : heap_)
-            out.push_back(std::move(n.cand));
-        heap_.clear();
+        drain([&](Candidate&& c) { out.push_back(std::move(c)); });
         return out;
     }
 
@@ -157,6 +161,7 @@ struct NormalizedToddSearch {
     NormalizedSourcePool     pool{};
     Int                      actions_per_bucket = 1;
     NormalizedZBucketSearch  buckets{};
+    bool                     skip_tohpe_only = false;
 };
 
 struct NormalizedPolicyConfig {
@@ -247,6 +252,7 @@ NormalizedPolicyConfig normalize_policy_config(PolicyConfig config) {
                 .pool               = normalize_source_pool(config.todd.pool),
                 .actions_per_bucket = std::max(config.todd.actions_per_bucket, static_cast<Int>(1)),
                 .buckets            = normalize_bucket_search(config.todd.buckets),
+                .skip_tohpe_only    = config.todd.skip_tohpe_only,
             },
     };
     if (out.pool.neutral_trials < 0) throw std::invalid_argument("neutral_trials must be nonnegative");
@@ -336,8 +342,9 @@ class DistinctSourcePool {
     }
 
     void merge_bucket(TopKPool<ExplorationScorer>& bucket, const NullSpace& ns) {
-        for (auto& c : bucket.release_unsorted())
+        bucket.drain([&](Candidate&& c) {
             offer(std::move(c), [&](auto& scratch) { return ns.apply(c.vec, scratch); });
+        });
     }
 
     FinalizedActions release() { return std::move(heap_); }
@@ -655,9 +662,8 @@ void generate_bucket_candidates(PolicyIterationContext& ctx, const NormalizedPol
     ToddIndex::BucketOrder order(index, b.temperature, b.random_fraction, order_rng);
     auto& pool = out.pools.todd_pool;
     auto& stats = out.stats;
-    std::vector<SumEntry> bucket_entries;
-    bucket_entries.reserve(static_cast<std::size_t>(index.max_bucket()));
     auto& generator = ctx.get_full_gen();
+    TopKPool<ExplorationScorer> bucket_pool(search.actions_per_bucket, config.escore());
 
     for (std::size_t i = 0; i < limit; ++i) {
         // max_buckets is a soft cap. Keep looking for the first positive action
@@ -669,17 +675,10 @@ void generate_bucket_candidates(PolicyIterationContext& ctx, const NormalizedPol
         const auto [bucket_id, bucket_size] = order.next();
         stats.total += 1;
         stats.z_researched += 1;
-        if (!index.materialize_bucket(bucket_id, bucket_entries) || bucket_entries.empty())
-            continue;
-
-        const SumEntry* ptr       = bucket_entries.data();
-        const index_t   len       = static_cast<index_t>(bucket_entries.size());
-        const index_t k           = ptr[0].a;
-        const bool    is_single   = !ptr[0].is_pair();
-        const index_t l           = is_single ? k_single_sentinel<index_t>() : static_cast<index_t>(ptr[0].b);
-        const Row     key         = index.key_of(bucket_id);
-        auto ns = generator.make(key.cview(), ptr, len);
-        const index_t full_dim = ns.basis().rows();
+        auto bucket = generator.make_bucket(bucket_id, search.skip_tohpe_only);
+        stats.todd_screened += bucket.screened;
+        stats.todd_skipped += bucket.skipped;
+        const index_t full_dim = bucket.dim;
         const auto    n          = stats.total;
         update_mean_value(stats.mean_basis, full_dim, n);
         update_mean_value(stats.mean_mr, bucket_size, n);
@@ -687,11 +686,14 @@ void generate_bucket_candidates(PolicyIterationContext& ctx, const NormalizedPol
             std::max(stats.max_basis, detail::checked_int_from_index(full_dim, "Stats basis dimension overflow"));
         stats.max_bucket =
             std::max(stats.max_bucket, detail::checked_int_from_index(bucket_size, "Stats bucket size overflow"));
-        if (full_dim == 0)
-            continue;
+        if (!bucket.space) continue;
+        const auto& ns = *bucket.space;
+        const auto& key = ns.vector_ref();
+        const index_t k = bucket.first.a;
+        const bool is_single = !bucket.first.is_pair();
+        const index_t l = is_single ? k_single_sentinel<index_t>() : index_t(bucket.first.b);
 
         PyRNG local_rng(mixed_seed(ctx.base_seed, k, is_single ? 0 : l, i, CandidateSourceTodd));
-        auto bucket_pool = TopKPool<ExplorationScorer>(search.actions_per_bucket, config.escore());
         const Int basis_dim = detail::checked_int_from_index(full_dim, "Todd basis dimension overflow");
         const Int z_weight = detail::checked_int_from_index(key.count(), "Candidate z weight overflow");
         const Int z_size = detail::checked_int_from_index(key.size(), "Candidate z size overflow");
@@ -742,7 +744,7 @@ static void score_finalists(FinalizedActions& finalized, const NormalizedPolicyC
     const bool need_tohpe_dim = score_fn.needs_tohpe_dim();
     for (auto& [cand, state] : finalized) {
         if (need_tohpe_dim) {
-            cand.tohpe_dim = detail::checked_int_from_index(get_tohpe_basis(state).rows(), "Candidate TOHPE dimension overflow");
+            cand.tohpe_dim = detail::checked_int_from_index(get_tohpe_dim(state), "Candidate TOHPE dimension overflow");
         }
         cand.num_better_dim        = svs.better_dim(cand.basis_dim);
         cand.num_better_red        = svs.better_red(cand.reduction);
@@ -820,7 +822,7 @@ FinalizedActions merge_and_finalize_candidates(PolicyIterationContext& ctx, cons
     for (auto& action : out.pools.todd_pool.release())
         merge(std::move(action));
 
-    // Quotas depend only on exploration scores. Compute successor bases and
+    // Quotas depend only on exploration scores. Compute successor dimensions and
     // ranks only for survivors, using the complete population for comparisons.
     auto finalized = limit_unique_actions(std::move(unique), config.pool.final_size, config.tohpe.pool.reserve,
                                           config.todd.pool.reserve);
@@ -861,6 +863,8 @@ static void merge_probe_stats(Stats& total, const Stats& part, index_t previous_
     merge_mean(total.mean_final_tohpe_dim, part.mean_final_tohpe_dim, previous_final, added_final);
     total.total += part.total;
     total.z_researched += part.z_researched;
+    total.todd_screened += part.todd_screened;
+    total.todd_skipped += part.todd_skipped;
     total.evaluated += part.evaluated;
     total.nonzero += part.nonzero;
     total.accepted += part.accepted;

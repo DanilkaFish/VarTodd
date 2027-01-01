@@ -359,17 +359,31 @@ void require_top_count_set(const std::vector<CountWSScore>& actual,
 void check_bucket_lengths() {
     detail::BucketLengths lengths;
 
-    lengths.assign({0, 1, 9, 255}, 255);
-    require(lengths.count_bytes() == 1, "byte bucket lengths not selected");
-    require(lengths.get(3) == 255, "byte bucket length changed");
+    for (const std::uint32_t size : {255u, 256u, 65535u, 65536u, 2u, 1u}) {
+        std::vector<detail::DuplicateBucket> groups;
+        if (size > 1)
+            groups.push_back({1, 0, size - 1});
+        lengths.assign(3, size, groups);
+        require(lengths.count_bytes() == (size < 256 ? 1u : size < 65536 ? 2u : 4u),
+                "incorrect bucket length width");
+        require(lengths.get(0) == 1 && lengths.get(1) == size && lengths.get(2) == 1 && lengths.get(3) == 0,
+                "stale or truncated compact bucket length");
+    }
+    lengths.assign(0, 0, {});
+    require(lengths.size() == 0 && lengths.get(0) == 0, "empty bucket lengths retained old values");
 
-    lengths.assign({0, 256, 65535}, 65535);
-    require(lengths.count_bytes() == 2, "16-bit bucket lengths not selected");
-    require(lengths.get(1) == 256, "16-bit bucket length changed");
-
-    lengths.assign({0, 65536}, 65536);
-    require(lengths.count_bytes() == 4, "32-bit bucket lengths not selected");
-    require(lengths.get(1) == 65536, "32-bit bucket length changed");
+    // A large table with a 32-bit bucket, two smaller groups and a singleton.
+    // Each zero pairs with both nonzero rows, which also occur as singles.
+    Matrix mixed(606, 96);
+    mixed[604].set(0);
+    mixed[605].set(95);
+    ToddIndex index(mixed);
+    const auto zeros = 604u * 605u / 2u;
+    require(index.buckets_num() == 4 && index.bucket_length_bytes() == 4 && index.max_bucket() == zeros,
+            "large duplicate group selected the wrong bucket width or maximum");
+    require(index.bucket_size(0) == zeros && index.bucket_size(1) == 605 && index.bucket_size(2) == 605 &&
+                index.bucket_size(3) == 1 && index.pair_bucket_id(604, 605) == 3,
+            "duplicate groups and singleton lengths disagree with the matrix");
 }
 
 void check_packed_count_storage() {

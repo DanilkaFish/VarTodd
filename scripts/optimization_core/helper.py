@@ -375,6 +375,7 @@ def _to_todd_search(x: Any) -> "ToddSearch":
         return ToddSearch(
             sampling=_to_sampling_budget(x.get("sampling", SamplingBudget())),
             pool=_to_source_pool(x.get("pool", SourcePool(keep=16, reserve=0)), default_keep=16),
+            skip_tohpe_only=bool(x.get("skip_tohpe_only", False)),
             actions_per_bucket=int(x.get("actions_per_bucket", 4)),
             buckets=_to_z_bucket_search(x.get("buckets", ZBucketSearch())),
         )
@@ -508,7 +509,7 @@ def dao_rank_to_str(daos: List[Dao], ranks: List[int]):
         ranks,
         lambda t: (
             f"pool:{int(t.pool.keep)}/{int(t.pool.reserve)} "
-            f"per_bucket:{int(t.actions_per_bucket)} "
+            f"per_bucket:{int(t.actions_per_bucket)} skip_tohpe_only:{t.skip_tohpe_only} "
             f"z:min_buckets:{int(t.buckets.min_buckets)}/max_buckets:{int(t.buckets.max_buckets)}"
             f"/limit_bucket:{int(t.buckets.limit_bucket)}"
             f"/temperature:{t.buckets.temperature:g}/random_fraction:{t.buckets.random_fraction:g} sampling:{t.sampling}"

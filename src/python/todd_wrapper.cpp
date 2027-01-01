@@ -525,6 +525,8 @@ py::class_<Stats>(m, "Stats")
     .def(py::init<>())
     .def_readwrite("total", &Stats::total)
     .def_readwrite("z_researched", &Stats::z_researched)
+    .def_readonly("todd_screened", &Stats::todd_screened)
+    .def_readonly("todd_skipped", &Stats::todd_skipped)
     .def_readwrite("nonzero", &Stats::nonzero)
     .def_readwrite("evaluated", &Stats::evaluated)
     .def_readwrite("rejected", &Stats::rejected)
@@ -577,11 +579,13 @@ py::class_<Stats>(m, "Stats")
                 s.max_reduction,
                 s.max_bucket,
                 0, // legacy third source
-                s.nonfinite_score_count
+                s.nonfinite_score_count,
+                s.todd_screened,
+                s.todd_skipped
             );
         },
         [](py::tuple t) {
-            if (t.size() < 14 || t.size() > 18)
+            if (t.size() < 14 || (t.size() > 18 && t.size() != 20))
                 throw std::runtime_error("Invalid state!");
 
             Stats s;
@@ -602,8 +606,12 @@ py::class_<Stats>(m, "Stats")
                 s.max_basis = t[13].cast<decltype(s.max_basis)>();
                 s.max_reduction = t[14].cast<decltype(s.max_reduction)>();
                 s.max_bucket = t[15].cast<decltype(s.max_bucket)>();
-                if (t.size() == 18)
+                if (t.size() >= 18)
                     s.nonfinite_score_count = t[17].cast<index_t>();
+                if (t.size() == 20) {
+                    s.todd_screened = t[18].cast<index_t>();
+                    s.todd_skipped = t[19].cast<index_t>();
+                }
             } else if (t.size() == 15 && py::isinstance<py::int_>(t[2])) {
                 s.z_researched = t[1].cast<decltype(s.z_researched)>();
                 s.nonzero = t[2].cast<decltype(s.nonzero)>();
@@ -1063,11 +1071,14 @@ py::class_<Stats>(m, "Stats")
             }));
 
     py::class_<ToddSearch>(m, "ToddSearch")
-        .def(py::init([](SamplingBudget sampling, SourcePool pool, Int actions_per_bucket, ZBucketSearch buckets) {
-                 return ToddSearch{std::move(sampling), pool, actions_per_bucket, buckets};
+        .def(py::init([](SamplingBudget sampling, SourcePool pool, Int actions_per_bucket,
+                         ZBucketSearch buckets, bool skip_tohpe_only) {
+                 return ToddSearch{std::move(sampling), pool, actions_per_bucket, buckets, skip_tohpe_only};
              }),
              py::arg("sampling") = SamplingBudget(), py::arg("pool") = SourcePool{16, 0},
-             py::arg("actions_per_bucket") = 4, py::arg("buckets") = ZBucketSearch())
+             py::arg("actions_per_bucket") = 4, py::arg("buckets") = ZBucketSearch(),
+             py::arg("skip_tohpe_only") = false)
+        .def_readwrite("skip_tohpe_only", &ToddSearch::skip_tohpe_only)
         .def_readwrite("sampling", &ToddSearch::sampling)
         .def_readwrite("pool", &ToddSearch::pool)
         .def_readwrite("actions_per_bucket", &ToddSearch::actions_per_bucket)
@@ -1075,15 +1086,22 @@ py::class_<Stats>(m, "Stats")
         .def("__repr__", [](const ToddSearch& s) {
             return "ToddSearch(sampling=" + sampling_budget_repr(s.sampling) + ", pool=" +
                    source_pool_repr(s.pool) + ", actions_per_bucket=" +
-                   int_repr(s.actions_per_bucket) + ", buckets=ZBucketSearch(...))";
+                   int_repr(s.actions_per_bucket) + ", buckets=ZBucketSearch(...), skip_tohpe_only=" +
+                   (s.skip_tohpe_only ? "True)" : "False)");
         })
         .def(py::pickle(
-            [](const ToddSearch& s) { return py::make_tuple(s.sampling, s.pool, s.actions_per_bucket, s.buckets); },
+            [](const ToddSearch& s) -> py::tuple {
+                if (!s.skip_tohpe_only)
+                    return py::make_tuple(s.sampling, s.pool, s.actions_per_bucket, s.buckets);
+                return py::make_tuple(s.sampling, s.pool, s.actions_per_bucket, s.buckets, true);
+            },
             [](py::tuple t) {
                 if (t.size() != 4 && t.size() != 5)
                     throw std::runtime_error("Invalid state for ToddSearch");
                 return ToddSearch{t[0].cast<SamplingBudget>(), t[1].cast<SourcePool>(), t[2].cast<Int>(),
-                                  t[3].cast<ZBucketSearch>()};
+                                  t[3].cast<ZBucketSearch>(),
+                                  // Legacy fifth fields held a sampling budget.
+                                  t.size() == 5 && py::isinstance<py::bool_>(t[4]) && t[4].cast<bool>()};
             }));
 
     py::class_<PolicyConfig>(m, "PolicyConfig")

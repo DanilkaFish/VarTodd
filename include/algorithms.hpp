@@ -19,12 +19,7 @@ struct PivotMap {
     std::size_t               size() const { return len; }
     void                      reset(std::size_t n) {
         len = 0;
-        if (row.size() < n) {
-            row.resize(n);
-            // has_pivot = Row(n);
-        }
-        std::fill(row.begin(), row.end(), npos);
-        // has_pivot.reset(); // O(n) but paid once per call, vs. O(n^2) get()s below
+        row.assign(n, npos);
     }
 
     // Branchless: build the row[col] vs npos select from the raw bit word,
@@ -55,6 +50,7 @@ struct RrefResult {
 };
 void          gauss_elimination_inplace_rref(Matrix& A, Matrix& aug, PivotMap& pivots);
 Matrix        get_tohpe_basis(const Matrix& P);
+index_t       get_tohpe_dim(const Matrix& P);
 Matrix        row_dependency_basis(Matrix&& A);
 Matrix        basis_gauss_elimination(Matrix&& A);
 Matrix        extract_basis(const Matrix& kernel, const PivotMap& pivots);

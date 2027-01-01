@@ -122,6 +122,8 @@ struct SeenValues {
 struct Stats {
     index_t total                  = 0;
     index_t z_researched           = 0;
+    index_t todd_screened          = 0; // certified without the full solve
+    index_t todd_skipped           = 0; // skipped by skip_tohpe_only
     index_t nonzero                = 0;
     index_t evaluated              = 0;
     index_t accepted               = 0;
@@ -330,6 +332,8 @@ struct ToddSearch {
     SourcePool     pool{16, 0};
     Int            actions_per_bucket = 4;
     ZBucketSearch  buckets{};
+    // Skip sampling if the bucket adds no independent y beyond transformed TOHPE.
+    bool           skip_tohpe_only = false;
 
     bool enabled() const noexcept {
         return pool.keep > 0 && buckets.limit_bucket != 0 &&

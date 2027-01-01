@@ -62,12 +62,86 @@ class TestPolicyIteration(unittest.TestCase):
         self.assertAlmostEqual(config.todd.buckets.temperature, 0.35)
         self.assertAlmostEqual(config.todd.buckets.random_fraction, 0.1)
 
+    def test_todd_filter_schedule_and_legacy_pickle(self):
+        from helper import _to_todd_search
+        self.assertTrue(_to_todd_search({"skip_tohpe_only": True}).skip_tohpe_only)
+        mode = ModeDao.from_dict({"todd": {"skip_tohpe_only": True}})
+        config = native.PolicyConfig(**pickle.loads(pickle.dumps(mode)).policy_kwargs(depth=10))
+        self.assertTrue(pickle.loads(pickle.dumps(config)).todd.skip_tohpe_only)
+        original = native.ToddSearch().__getstate__()
+        self.assertEqual(len(original), 4)
+        for state in (original, original + (native.SamplingBudget(),)):
+            search = native.ToddSearch.__new__(native.ToddSearch)
+            search.__setstate__(state)
+            self.assertFalse(search.skip_tohpe_only)
+
+    def test_todd_filter_preserves_mixed_buckets_and_hard_cap(self):
+        path = ROOT / "data/init_npy/gf_mult_Vandaele_wo_ancilla/gf2^5_520.npy"
+        m = native.Matrix.from_numpy(np.load(path))
+        cfg = native.PolicyConfig()
+        cfg.todd.buckets = native.ZBucketSearch(128, 128, 0, 0, 128)
+        base = native.policy_iteration(m, cfg, 71)
+        self.assertEqual(base.stats.todd_skipped, 0)
+        cfg.todd.skip_tohpe_only = True
+        filtered = native.policy_iteration(m, cfg, 71)
+        self.assertEqual(filtered.stats.z_researched, 128)
+        self.assertGreater(filtered.stats.todd_skipped, 0)
+        self.assertGreater(filtered.stats.accepted_todd, 0)
+        self.assertLess(filtered.stats.evaluated, base.stats.evaluated)
+        self.assertEqual(filtered.stats.accepted_tohpe, base.stats.accepted_tohpe)
+        self.assertEqual(filtered.stats.mean_basis, base.stats.mean_basis)
+        self.assertEqual(filtered.stats.todd_screened, 0)  # small width, full solve
+        for state in filtered.states:
+            np.testing.assert_array_equal(native.Tensor3D(m).to_numpy(), native.Tensor3D(state).to_numpy())
+
+    def test_threaded_screen_and_filter(self):
+        def run(job):
+            n, skip = job
+            arr = np.random.default_rng(710).integers(0, 2, size=(26, n), dtype=np.uint8)
+            arr[:7] = 0
+            arr[:7, :3] = (np.arange(1, 8)[:, None] >> np.arange(3)) & 1
+            matrix = native.Matrix.from_numpy(arr)
+            config = native.PolicyConfig()
+            config.todd = native.ToddSearch(
+                buckets=native.ZBucketSearch(256, 256, 0.3, 0.3, 256),
+                skip_tohpe_only=skip,
+            )
+            result = native.policy_iteration(matrix, config, 71)
+            stats = pickle.loads(pickle.dumps(result.stats))
+            self.assertGreater(stats.todd_screened, 0)
+            self.assertEqual(stats.z_researched, 256)
+            self.assertEqual(stats.todd_skipped, 256 if skip else 0)
+            self.assertEqual(stats.accepted_todd == 0, skip)
+            self.assertGreater(stats.accepted_tohpe, 0)
+            return stats.todd_screened, fingerprint(result)
+
+        jobs = [(n, skip) for n in (30, 96) for skip in (False, True)]
+        expected = list(map(run, jobs))
+        with ThreadPoolExecutor(4) as workers:
+            self.assertEqual(list(workers.map(run, jobs * 5)), expected * 5)
+
     def test_legacy_disabled_source_only(self):
         legacy = native.TohpePrefixSearch()
         native.PolicyConfig(tohpeprefix=legacy)
         legacy.pool.keep = 1
         with self.assertRaises(ValueError):
             native.PolicyConfig(tohpeprefix=legacy)
+
+    def test_legacy_grouped_policy_and_profile(self):
+        import mcts_dao
+        from scripts.optimization_core import mcts_dao as core_dao
+
+        disabled = {"pool": {"keep": 0, "reserve": 0}}
+        for dao in (mcts_dao, core_dao):
+            with self.subTest(runner=dao.__name__):
+                for source in (disabled, [(100, native.TohpePrefixSearch()), (50, disabled)]):
+                    mode = dao.ModeDao.from_dict({"tohpeprefix": source})
+                    self.assertNotIn("tohpeprefix", mode.policy_kwargs(depth=10))
+                for pool in ({"keep": 1}, {"keep": 0, "reserve": 1}):
+                    with self.assertRaisesRegex(ValueError, "removed TOHPEprefix"):
+                        dao.ModeDao.from_dict({"tohpeprefix": [(100, disabled), (50, {"pool": pool})]})
+                profile = dao.Path._format_policy_profile("legacy", (), [], [])
+                self.assertIn("target_red:1..any", profile)
 
     def test_invalid_score_count_survives_pickle(self):
         config = native.PolicyConfig()

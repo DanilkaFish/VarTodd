@@ -54,3 +54,19 @@ and failed walks. `chosen` describes the final positive actions.
 `neutral_revisits` counts rejected proposals returning to a visited matrix.
 `stats.z_researched` includes `neutral_z_researched`. The runner records
 the successful walk and reduction as one `neutral_escape` edge.
+
+## TODD bucket filtering
+
+Use `ToddSearch(..., skip_tohpe_only=True)` to sample only buckets that add
+at least one independent direction beyond the transformed TOHPE basis.
+The default is `False`. A qualifying bucket still uses the full basis, so
+combinations with TOHPE remain available. The test considers all possible
+TOHPE actions even when the TOHPE sampler is disabled or has a small budget.
+Skipping can remove useful reductions and neutral moves. Set a finite
+`limit_bucket` since the soft stop can take longer to reach.
+
+`stats.z_researched` includes every visited bucket. `stats.todd_screened`
+counts buckets where a compact rank test proved the full solve unnecessary.
+This exact optimization runs in either mode. `stats.todd_skipped` counts
+buckets omitted by the optional filter after either the test or a full solve.
+The counters can overlap.

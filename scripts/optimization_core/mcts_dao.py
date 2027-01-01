@@ -234,6 +234,7 @@ class Path:
             ("neutral_trials", _as_int(action_pool.neutral_trials)),
             ("neutral_pool", _as_int(action_pool.neutral_pool)),
             ("randomize_ties", int(tohpe.randomize_ties)),
+            ("skip_tohpe_only", int(todd.skip_tohpe_only)),
             ("action_pool_final_size", _as_int(action_pool.final_size)),
             ("tohpe_sampling", fmt_sampling(tohpe.sampling)),
             ("todd_sampling", fmt_sampling(todd.sampling)),
@@ -317,6 +318,8 @@ class Path:
                      f" neutral_pool:{values.get('neutral_pool', '-1')}")
         if int(values.get("randomize_ties", 0)):
             line += " randomize_ties:True"
+        if int(values.get("skip_tohpe_only", 0)):
+            line += " skip_tohpe_only:True"
         if float(values.get("todd_z_temperature", 0)) or float(values.get("todd_z_random_fraction", 0)):
             line += (f" z_temperature:{values.get('todd_z_temperature', '0')}"
                      f" random_fraction:{values.get('todd_z_random_fraction', '0')}")
@@ -890,6 +893,7 @@ def _as_todd_search(x: Any) -> ToddSearch:
         return ToddSearch(
             sampling=_as_sampling_budget(x.get("sampling", SamplingBudget())),
             pool=_as_source_pool(x.get("pool", SourcePool(keep=16, reserve=0))),
+            skip_tohpe_only=bool(x.get("skip_tohpe_only", False)),
             actions_per_bucket=_as_int(x.get("actions_per_bucket", 4)),
             buckets=_as_z_bucket_search(x.get("buckets", ZBucketSearch())),
         )
@@ -1047,6 +1051,19 @@ def _default_todd_search() -> ToddSearch:
     )
 
 
+def _check_disabled_prefix(value: Any) -> None:
+    # Old policies defaulted to a disabled source when the pool was omitted.
+    for _, source in RankSchedule.from_any(value).points:
+        if isinstance(source, Mapping):
+            if "pool" not in source:
+                continue
+            pool = _as_source_pool(source["pool"])
+        else:
+            pool = source.pool
+        if pool.keep > 0 or pool.reserve > 0:
+            raise ValueError("This saved policy requires the removed TOHPEprefix source")
+
+
 @dataclass(slots=True)
 class ModeDao:
     scores: RankSchedule[PolicyScores] = field(
@@ -1066,14 +1083,15 @@ class ModeDao:
         values = state[1] if isinstance(state, tuple) else state
         for name, value in values.items():
             if name == "tohpeprefix":
-                if any(s.pool.keep > 0 or s.pool.reserve > 0 for _, s in value.points):
-                    raise ValueError("This saved policy requires the removed TOHPEprefix source")
+                _check_disabled_prefix(value)
                 continue
             setattr(self, name, value)
 
     @staticmethod
     def from_dict(d: Mapping[str, Any]) -> "ModeDao":
-        supported_keys = {"scores", "selection", "pool", "tohpe", "todd"}
+        if "tohpeprefix" in d:
+            _check_disabled_prefix(d["tohpeprefix"])
+        supported_keys = {"scores", "selection", "pool", "tohpe", "todd", "tohpeprefix"}
         unsupported_keys = sorted(key for key in d if key not in supported_keys)
         if unsupported_keys:
             raise ValueError(

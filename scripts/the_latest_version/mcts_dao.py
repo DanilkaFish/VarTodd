@@ -234,14 +234,15 @@ class Path:
             ("neutral_trials", _as_int(action_pool.neutral_trials)),
             ("neutral_pool", _as_int(action_pool.neutral_pool)),
             ("randomize_ties", int(tohpe.randomize_ties)),
+            ("skip_tohpe_only", int(todd.skip_tohpe_only)),
             ("action_pool_final_size", _as_int(action_pool.final_size)),
             ("tohpe_sampling", fmt_sampling(tohpe.sampling)),
             ("todd_sampling", fmt_sampling(todd.sampling)),
             ("tohpe_pool", fmt_source_pool(tohpe.pool)),
             ("todd_pool", fmt_source_pool(todd.pool)),
             ("tohpe_z_choices", _as_int(tohpe.z_choices)),
-            ("target_min_red", _as_int(getattr(tohpe, "target_min_red", 2))),
-            ("target_max_red", _as_int(getattr(tohpe, "target_max_red", 8))),
+            ("target_min_red", _as_int(tohpe.target_min_red)),
+            ("target_max_red", _as_int(tohpe.target_max_red)),
             ("todd_actions_per_bucket", _as_int(todd.actions_per_bucket)),
             ("todd_z_min_buckets", _as_int(todd_buckets.min_buckets)),
             ("todd_z_max_buckets", _as_int(todd_buckets.max_buckets)),
@@ -295,8 +296,8 @@ class Path:
         tohpe_sampling_label = values.get("tohpe_sampling", "oh:all/sp:0/de:32/w:2")
         todd_samples = values.get("todd_sampling", "oh:all/sp:0/de:32/w:2")
         tohpe_z_choices = values.get("tohpe_z_choices", "8")
-        target_min_red = values.get("target_min_red", "2")
-        target_max_red = values.get("target_max_red", "8")
+        target_min_red = values.get("target_min_red", "1")
+        target_max_red = values.get("target_max_red", "any")
         todd_actions_per_bucket = values.get("todd_actions_per_bucket", "4")
         todd_min_z = values.get("todd_z_min_buckets", "32")
         todd_max_z = values.get("todd_z_max_buckets", "0")
@@ -318,6 +319,8 @@ class Path:
                      f" neutral_pool:{values.get('neutral_pool', '-1')}")
         if int(values.get("randomize_ties", 0)):
             line += " randomize_ties:True"
+        if int(values.get("skip_tohpe_only", 0)):
+            line += " skip_tohpe_only:True"
         if float(values.get("todd_z_temperature", 0)) or float(values.get("todd_z_random_fraction", 0)):
             line += (f" z_temperature:{values.get('todd_z_temperature', '0')}"
                      f" random_fraction:{values.get('todd_z_random_fraction', '0')}")
@@ -934,6 +937,7 @@ def _as_todd_search(x: Any) -> ToddSearch:
         return ToddSearch(
             sampling=_as_sampling_budget(x.get("sampling", SamplingBudget())),
             pool=_as_source_pool(x.get("pool", SourcePool(keep=16, reserve=0))),
+            skip_tohpe_only=bool(x.get("skip_tohpe_only", False)),
             actions_per_bucket=_as_int(x.get("actions_per_bucket", 4)),
             buckets=_as_z_bucket_search(x.get("buckets", ZBucketSearch())),
         )
@@ -1089,6 +1093,19 @@ def _default_todd_search() -> ToddSearch:
     )
 
 
+def _check_disabled_prefix(value: Any) -> None:
+    # Old policies defaulted to a disabled source when the pool was omitted.
+    for _, source in RankSchedule.from_any(value).points:
+        if isinstance(source, Mapping):
+            if "pool" not in source:
+                continue
+            pool = _as_source_pool(source["pool"])
+        else:
+            pool = source.pool
+        if pool.keep > 0 or pool.reserve > 0:
+            raise ValueError("This saved policy requires the removed TOHPEprefix source")
+
+
 @dataclass(slots=True)
 class ModeDao:
     scores: RankSchedule[PolicyScores] = field(
@@ -1108,14 +1125,15 @@ class ModeDao:
         values = state[1] if isinstance(state, tuple) else state
         for name, value in values.items():
             if name == "tohpeprefix":
-                if any(s.pool.keep > 0 or s.pool.reserve > 0 for _, s in value.points):
-                    raise ValueError("This saved policy requires the removed TOHPEprefix source")
+                _check_disabled_prefix(value)
                 continue
             setattr(self, name, value)
 
     @staticmethod
     def from_dict(d: Mapping[str, Any]) -> "ModeDao":
-        supported_keys = {"scores", "selection", "pool", "tohpe", "todd"}
+        if "tohpeprefix" in d:
+            _check_disabled_prefix(d["tohpeprefix"])
+        supported_keys = {"scores", "selection", "pool", "tohpe", "todd", "tohpeprefix"}
         unsupported_keys = sorted(key for key in d if key not in supported_keys)
         if unsupported_keys:
             raise ValueError(

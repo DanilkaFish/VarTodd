@@ -574,6 +574,8 @@ class NullSpace {
     const Matrix& basis() const noexcept { return w_->get_Y(); }
     const Matrix& P() const noexcept { return M_->P(); }
     const auto    vector() const noexcept { return w_->vector(); }
+    const Row&    vector_ref() const & noexcept { return w_->vector(); }
+    const Row&    vector_ref() const && = delete;
     index_t bucket_size() const noexcept {
         return w_->get_pairs().size() + (w_->get_special() != k_single_sentinel<index_t>());
     }
@@ -632,6 +634,17 @@ class TohpeGenerator {
 class FullToddGenerator {
   public:
     explicit FullToddGenerator(std::shared_ptr<MatrixWithData> M);
+
+    struct Bucket {
+        std::optional<NullSpace> space;
+        SumEntry first{0};
+        index_t dim = 0;
+        bool screened = false;
+        bool skipped = false;
+    };
+    // Only indexed buckets supply the matching, complete entries required
+    // by the rank shortcut. Direct kernel calls retain the general solver.
+    Bucket make_bucket(std::uint32_t id, bool skip_tohpe_only);
     auto make(RowCView z) const -> NullSpace;
     auto make(RowCView z, const SumEntry* ptr, index_t len) const -> NullSpace;
     auto make(index_t row) const -> NullSpace;
@@ -641,7 +654,14 @@ class FullToddGenerator {
     const Matrix& P() const noexcept { return M_->P(); }
 
   private:
+    Matrix solve_(RowCView z, const SumEntry* ptr, index_t len, detail::ToddSolveWorkspace& work) const;
+    bool certified_tohpe_only_(RowCView z, index_t len);
     std::shared_ptr<MatrixWithData> M_;
+    detail::ToddSolveWorkspace work_;
+    std::vector<SumEntry> entries_;
+    index_t eligible_ = 0;
+    std::vector<std::uint64_t> projection64_;
+    std::vector<unsigned __int128> projection128_;
 };
 
 } // namespace todd
