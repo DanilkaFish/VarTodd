@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import heapq
+import random
 import time
 from typing import Any
 
@@ -16,11 +17,14 @@ class Todd:
         self.depth = int(depth)
 
     @staticmethod
-    def _beam_key(node: Node) -> tuple[int, float]:
-        cand = node.incoming.cand if node.incoming is not None else None
-        if cand is None:
-            return (-node.state.rows, 0.0)
-        return (-node.state.rows, float(cand.final_score))
+    def _sample_beam(children, width, seed, iteration):
+        # Seed each depth independently so checkpoint resume needs no RNG state.
+        # Scores remain primary. Tied candidates compete across all parents.
+        rng = random.Random(f"{seed}:{iteration}")
+        return heapq.nlargest(
+            width, children,
+            key=lambda child: (float(child.incoming.cand.final_score), rng.random()),
+        )
 
     def run(
         self,
@@ -69,7 +73,7 @@ class Todd:
         counter = 0
         best_counter = 0
         nodes = [root]
-        for _ in range(self.depth):
+        for iteration in range(self.depth):
             merged_nodes: list[tuple[Node, float | None]] = []
             next_width = 1
             counter = max(counter, len(nodes))
@@ -78,15 +82,19 @@ class Todd:
                 pcfg = self.dao.policy_config_at(depth=node.state.rows, mode="default")
                 next_width = max(next_width, max(1, int(pcfg.selection.count)))
                 out: Result = policy_iteration(cur_mat=node.state, policy_cfg=pcfg, seed=seed, add_seed=0)
+                deadline_reached = stop_requested is not None and stop_requested()
                 chosen = out.chosen
                 states = out.states
                 if not chosen or not states:
+                    if deadline_reached:
+                        break
                     continue
                 if len(states) == len(chosen) + 1:
                     states = states[1:]
 
+                source = "neutral_escape" if getattr(out, "neutral_trials", 0) else "rollout"
                 for cand, state in zip(chosen, states):
-                    info = ActionInfo.from_candidate(cand, global_info=out.stats, source="rollout")
+                    info = ActionInfo.from_candidate(cand, global_info=out.stats, source=source)
                     child = node.add_child(
                         state=state,
                         incoming=info,
@@ -122,8 +130,10 @@ class Todd:
                     previous_score = float(previous.incoming.cand.final_score)
                     if child_score > previous_score:
                         merged_nodes[duplicate_index] = (child, seen_at)
+                if deadline_reached:
+                    break
             if not merged_nodes:
-                break 
+                break
             new_nodes = [child for child, _seen_at in merged_nodes]
             for child, seen_at in merged_nodes:
                 if child.state.rows < best_node.state.rows:
@@ -133,8 +143,8 @@ class Todd:
                         best_discovered_at = seen_at
                 if child.state.rows == best_node.state.rows:
                     best_counter += 1
-            nodes = heapq.nlargest(next_width, new_nodes, self._beam_key)
-            if stop_requested is not None and stop_requested():
+            nodes = self._sample_beam(new_nodes, next_width, seed, iteration)
+            if deadline_reached:
                 break
 
         if with_report:

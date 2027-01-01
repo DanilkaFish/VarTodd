@@ -97,7 +97,6 @@ SourcePool = _ext.SourcePool
 Stats = _ext.Stats
 ToddSearch = _ext.ToddSearch
 Tensor3D = _ext.Tensor3D
-TohpePrefixSearch = _ext.TohpePrefixSearch
 TohpeSearch = _ext.TohpeSearch
 ZBucketSearch = _ext.ZBucketSearch
 policy_iteration = _ext.policy_iteration

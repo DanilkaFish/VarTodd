@@ -5,10 +5,8 @@ good", but it cannot say "reduction *per dimension* is good" -- a quotient is
 not in the span of a linear form over the same knobs. This seed ranks by
 efficiency ratios rather than by magnitudes.
 
-The ratios are deliberately written on raw knobs where the normalizers would
-otherwise cancel: `nred / ndim` carries 1/bn above and 1/dn below and mostly
-divides out the very scaling the ratio was meant to expose, while `red / dim`
-is the quantity actually wanted.
+The efficiency ratio uses raw reduction and raw dimension. The additive terms
+use the current scoring API: raw reduction and normalized basis/z features.
 """
 
 from collections.abc import Iterable
@@ -41,31 +39,21 @@ def explore_score(k, p, fn):
     `red / dim` is reduction bought per dimension of the space that had to be
     built to find it -- an efficiency, not a magnitude. Two candidates with the
     same reduction rank differently when one needed a far larger space, and no
-    weighting of nred and ndim separately reproduces that ordering.
+    weighting of red and ndim separately reproduces that ordering.
 
-    The z term is relative too: `zsize / wvwn` is the z vector's length against
-    the parity matrix it lives in, so the penalty keeps its meaning as the rank
-    falls instead of drifting with the absolute size.
+    The z term is relative too: `nzw` is the z vector's density rather than its
+    raw weight, so the penalty keeps its meaning as the rank falls instead of
+    drifting with the absolute size.
     """
     yield_per_dim = k.red / fn.max(k.dim, 1.0)
-    relative_z = k.zsize / fn.max(k.wvwn, 1.0)
-    return yield_per_dim * p.w(0) + k.red * p.w(1) - relative_z * fn.abs(p.w(2))
+    return yield_per_dim * p.w(0) + k.red * p.w(1) - k.nzw * fn.abs(p.w(2))
 
 
 @policy.final
 def final_score(k, p, fn):
-    """Reduction weighted by how thin the pool it came from is.
-
-    `pool_size` against the summed per-source counts says whether the merged
-    pool is a broad field or a handful of survivors. A reduction that stands
-    out in a thin pool is weaker evidence than the same reduction in a crowded
-    one, and this is a property of the pool rather than of the candidate -- so
-    it can only enter as a factor, never as another additive knob term.
-    """
-    sources = k.pool_todd + k.pool_tohpe + k.pool_prefix
-    crowding = k.pool_size / fn.max(sources, 1.0)
+    """Combine raw reduction, successor dimension and exploration rank."""
     return (
-        k.red * p.w(0) * fn.clip(crowding, 0.25, 4.0)
+        k.red * p.w(0)
         + k.ntohpe * p.w(1)
         + (1.0 - k.nrank_score) * p.w(2)
     )
@@ -111,9 +99,7 @@ class Evaluator(BaseEvaluator):
                 SamplingBudget(one_hot=8, sparse=2, dense=0, sparse_max_weight=2),
                 SourcePool(keep=self.int_range(2, 5), reserve=1),
                 actions_per_bucket=2,
-                buckets=ZBucketSearch(
-                    min_buckets=16, max_buckets=todd_cap, limit_bucket=todd_cap
-                ),
+                buckets=ZBucketSearch(min_buckets=16, max_buckets=todd_cap, limit_bucket=todd_cap),
             )
         )
 

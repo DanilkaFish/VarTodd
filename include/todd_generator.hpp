@@ -40,13 +40,13 @@ inline Int checked_int_double(Int value, const char* what) {
 enum CandidateSource : Int {
     CandidateSourceUnknown     = 0,
     CandidateSourceTohpe       = 1,
-    CandidateSourceTohpePrefix = 2,
     CandidateSourceTodd        = 3,
 };
 
 struct Candidate {
     static constexpr std::uint32_t no_bucket_id = std::numeric_limits<std::uint32_t>::max();
 
+    std::uint64_t tie_key = 0;
     Row           vec;
     Row           z;
     float         final_score            = 0.0f;
@@ -63,7 +63,6 @@ struct Candidate {
     Int           num_better_pool_score  = 0;
     Int           pool_size              = 0;
     Int           pool_tohpe_size        = 0;
-    Int           pool_tohpeprefix_size  = 0;
     Int           pool_todd_size         = 0;
     Int           vec_weight             = 0;
     Int           z_weight               = 0;
@@ -123,12 +122,13 @@ struct SeenValues {
 struct Stats {
     index_t total                  = 0;
     index_t z_researched           = 0;
+    index_t todd_screened          = 0; // certified without the full solve
+    index_t todd_skipped           = 0; // skipped by skip_tohpe_only
     index_t nonzero                = 0;
     index_t evaluated              = 0;
     index_t accepted               = 0;
     index_t rejected               = 0;
     index_t accepted_tohpe         = 0;
-    index_t accepted_tohpeprefix   = 0;
     index_t accepted_todd          = 0;
     float   mean_mr                = 0.0f;
     float   mean_basis             = 0.0f;
@@ -137,8 +137,8 @@ struct Stats {
     float   max_final_tohpe_dim    = 0.0f;
     float   mean_final_tohpe_dim   = 0.0f;
     float   mean_final_score       = 0.0f;
-    float   max_pool_score         = -static_cast<float>(1 << 10);
-    float   max_final_score        = -static_cast<float>(1 << 10);
+    float   max_pool_score         = std::numeric_limits<float>::lowest();
+    float   max_final_score        = std::numeric_limits<float>::lowest();
     Int     max_basis              = 0;
     Int     max_reduction          = 0;
     Int     max_bucket             = 0;
@@ -160,7 +160,6 @@ struct CandidateExport {
     Int   num_better_pool_score{};
     Int   pool_size{};
     Int   pool_tohpe_size{};
-    Int   pool_tohpeprefix_size{};
     Int   pool_todd_size{};
     Int   source{CandidateSourceUnknown};
     std::string src = "unknown";
@@ -170,6 +169,13 @@ struct Result {
     std::vector<CandidateExport> chosen;
     std::vector<Matrix>          states;
 
+    // Ordered neutral prefix shared by all improving successors. Empty for
+    // direct moves and unsuccessful walks. chosen describes the last expansion.
+    std::vector<Matrix> neutral_states;
+    std::vector<CandidateExport> neutral_actions;
+    index_t neutral_trials = 0;
+    index_t neutral_z_researched = 0;
+    index_t neutral_revisits = 0;
     Stats         stats;
     std::uint64_t seed{};
 };
@@ -190,7 +196,6 @@ static CandidateExport export_candidate(Candidate const& c) {
         .num_better_pool_score  = c.num_better_pool_score,
         .pool_size              = c.pool_size,
         .pool_tohpe_size        = c.pool_tohpe_size,
-        .pool_tohpeprefix_size  = c.pool_tohpeprefix_size,
         .pool_todd_size         = c.pool_todd_size,
         .source                 = c.source,
         .src                    = c.src,
@@ -222,10 +227,9 @@ struct PolicyScorer {
         f.rank_score = static_cast<float>(cand.num_better_pool_score);
         f.pool_size  = static_cast<float>(cand.pool_size);
         f.pool_tohpe = static_cast<float>(cand.pool_tohpe_size);
-        f.pool_prefix = static_cast<float>(cand.pool_tohpeprefix_size);
         f.pool_todd  = static_cast<float>(cand.pool_todd_size);
         f.source     = static_cast<float>(cand.source);
-        f.bucket_id  = static_cast<float>(cand.bucket_id);
+        f.bucket_id  = cand.bucket_id == Candidate::no_bucket_id ? -1.0f : static_cast<float>(cand.bucket_id);
         f.k_idx      = static_cast<float>(cand.k);
         f.l_idx      = static_cast<float>(cand.l);
         return program->eval(f, params);
@@ -277,6 +281,8 @@ struct ActionSelection {
 
 struct ActionPool {
     Int final_size = 16;
+    Int neutral_trials = 0; // maximum consecutive neutral steps before giving up
+    Int neutral_pool = -1;  // local witness reservoir, -1 follows neutral_trials
 };
 
 struct SamplingBudget {
@@ -287,10 +293,15 @@ struct SamplingBudget {
 };
 
 struct SourcePool {
+    // TOHPE keeps raw candidates. Bucket sources keep distinct successors after the per-bucket cap.
     Int keep    = 1;
     Int reserve = 0;
 };
 
+// Draw without replacement. With both controls off, visit largest buckets
+// first and break ties by ascending ID. Otherwise each draw is uniform with
+// probability random_fraction, and the remainder use size priority (T=0)
+// or weights (1 + size)^(1/T) for temperature T > 0.
 struct ZBucketSearch {
     Int   min_buckets     = 32;
     Int   max_buckets     = 0;
@@ -313,13 +324,7 @@ struct TohpeSearch {
     // target_min_red must be > 0: a zero reduction is not a usable action.
     Int            target_min_red = 1;
     Int            target_max_red = std::numeric_limits<Int>::max();
-};
-
-struct TohpePrefixSearch {
-    SamplingBudget sampling{};
-    SourcePool     pool{0, 0};
-    Int            actions_per_bucket = 4;
-    ZBucketSearch  buckets{};
+    bool           randomize_ties = false;
 };
 
 struct ToddSearch {
@@ -327,6 +332,13 @@ struct ToddSearch {
     SourcePool     pool{16, 0};
     Int            actions_per_bucket = 4;
     ZBucketSearch  buckets{};
+    // Skip sampling if the bucket adds no independent y beyond transformed TOHPE.
+    bool           skip_tohpe_only = false;
+
+    bool enabled() const noexcept {
+        return pool.keep > 0 && buckets.limit_bucket != 0 &&
+               (sampling.one_hot != 0 || sampling.sparse > 0 || sampling.dense > 0);
+    }
 };
 
 struct PolicyConfig {
@@ -335,7 +347,6 @@ struct PolicyConfig {
     ActionPool      pool{};
     TohpeSearch     tohpe{};
     ToddSearch      todd{};
-    TohpePrefixSearch tohpeprefix{};
 };
 
 auto policy_iteration_impl(const std::shared_ptr<MatrixWithData>& data, PolicyConfig config, index_t seed = 1,

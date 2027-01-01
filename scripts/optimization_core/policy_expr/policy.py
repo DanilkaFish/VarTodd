@@ -405,8 +405,6 @@ def _knob_value(values: dict, name: str) -> float:
         return raw("rank_score") / population
     if name == "f_tohpe":
         return raw("pool_tohpe") / pool
-    if name == "f_prefix":
-        return raw("pool_prefix") / pool
     if name == "f_todd":
         return raw("pool_todd") / pool
     if name == "zsize":

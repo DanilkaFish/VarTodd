@@ -110,9 +110,7 @@ class Evaluator(BaseEvaluator):
                 SamplingBudget(one_hot=8, sparse=2, dense=0, sparse_max_weight=2),
                 SourcePool(keep=self.int_range(3, 6), reserve=1),
                 actions_per_bucket=2,
-                buckets=ZBucketSearch(
-                    min_buckets=16, max_buckets=todd_cap, limit_bucket=todd_cap
-                ),
+                buckets=ZBucketSearch(min_buckets=16, max_buckets=todd_cap, limit_bucket=todd_cap),
             )
         )
 

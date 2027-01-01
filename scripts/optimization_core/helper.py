@@ -19,7 +19,6 @@ from .node import (
     SourcePool,
     Tensor3D,
     ToddSearch,
-    TohpePrefixSearch,
     TohpeSearch,
     ZBucketSearch,
 )
@@ -298,7 +297,11 @@ def _to_action_pool(x: Any) -> "ActionPool":
     if isinstance(x, ActionPool):
         return x
     if isinstance(x, Mapping):
-        return ActionPool(final_size=int(x.get("final_size", 16)))
+        return ActionPool(
+            final_size=int(x.get("final_size", 16)),
+            neutral_trials=int(x.get("neutral_trials", 0)),
+            neutral_pool=int(x.get("neutral_pool", -1)),
+        )
     if isinstance(x, (int, float)) and not isinstance(x, bool):
         return ActionPool(final_size=int(x))
     raise TypeError("ActionPool expects ActionPool, mapping, or integer final_size")
@@ -356,26 +359,14 @@ def _to_tohpe_search(x: Any) -> "TohpeSearch":
             sampling=_to_sampling_budget(x.get("sampling", SamplingBudget())),
             pool=_to_source_pool(x.get("pool", SourcePool(keep=2, reserve=0)), default_keep=2),
             z_choices=int(x.get("z_choices", 8)),
+            target_min_red=int(x.get("target_min_red", 1)),
+            randomize_ties=bool(x.get("randomize_ties", False)),
+            target_max_red=int(x.get("target_max_red", 2**31 - 1)),
         )
     raise TypeError("TohpeSearch expects TohpeSearch or mapping")
 
 def _to_tohpe_search_schedule(x: Any) -> "RankSchedule":
     return _converted_rank_schedule(x, _to_tohpe_search)
-
-def _to_tohpeprefix_search(x: Any) -> "TohpePrefixSearch":
-    if isinstance(x, TohpePrefixSearch):
-        return x
-    if isinstance(x, Mapping):
-        return TohpePrefixSearch(
-            sampling=_to_sampling_budget(x.get("sampling", SamplingBudget())),
-            pool=_to_source_pool(x.get("pool", SourcePool(keep=0, reserve=0)), default_keep=0),
-            actions_per_bucket=int(x.get("actions_per_bucket", 4)),
-            buckets=_to_z_bucket_search(x.get("buckets", ZBucketSearch())),
-        )
-    raise TypeError("TohpePrefixSearch expects TohpePrefixSearch or mapping")
-
-def _to_tohpeprefix_search_schedule(x: Any) -> "RankSchedule":
-    return _converted_rank_schedule(x, _to_tohpeprefix_search)
 
 def _to_todd_search(x: Any) -> "ToddSearch":
     if isinstance(x, ToddSearch):
@@ -384,6 +375,7 @@ def _to_todd_search(x: Any) -> "ToddSearch":
         return ToddSearch(
             sampling=_to_sampling_budget(x.get("sampling", SamplingBudget())),
             pool=_to_source_pool(x.get("pool", SourcePool(keep=16, reserve=0)), default_keep=16),
+            skip_tohpe_only=bool(x.get("skip_tohpe_only", False)),
             actions_per_bucket=int(x.get("actions_per_bucket", 4)),
             buckets=_to_z_bucket_search(x.get("buckets", ZBucketSearch())),
         )
@@ -501,21 +493,15 @@ def dao_rank_to_str(daos: List[Dao], ranks: List[int]):
     out["action_pool"] = object_rank_shedule_to_str(
         [dao.mode.pool for dao in daos],
         ranks,
-        lambda p: f"final:{int(p.final_size)}",
+        lambda p: (f"final:{int(p.final_size)} neutral_trials:{p.neutral_trials} "
+                   f"neutral_pool:{p.neutral_pool}"),
     )
     out["tohpe"] = object_rank_shedule_to_str(
         [dao.mode.tohpe for dao in daos],
         ranks,
         lambda t: (
-            f"pool:{int(t.pool.keep)}/{int(t.pool.reserve)} z_choices:{int(t.z_choices)} sampling:{t.sampling}"
-        ),
-    )
-    out["tohpeprefix"] = object_rank_shedule_to_str(
-        [dao.mode.tohpeprefix for dao in daos],
-        ranks,
-        lambda t: (
-            f"pool:{int(t.pool.keep)}/{int(t.pool.reserve)} actions:{int(t.actions_per_bucket)} "
-            f"buckets:{t.buckets} sampling:{t.sampling}"
+            f"pool:{int(t.pool.keep)}/{int(t.pool.reserve)} z_choices:{int(t.z_choices)} "
+            f"target_red:{t.target_min_red}..{t.target_max_red} randomize_ties:{t.randomize_ties} sampling:{t.sampling}"
         ),
     )
     out["todd"] = object_rank_shedule_to_str(
@@ -523,9 +509,10 @@ def dao_rank_to_str(daos: List[Dao], ranks: List[int]):
         ranks,
         lambda t: (
             f"pool:{int(t.pool.keep)}/{int(t.pool.reserve)} "
-            f"per_bucket:{int(t.actions_per_bucket)} "
+            f"per_bucket:{int(t.actions_per_bucket)} skip_tohpe_only:{t.skip_tohpe_only} "
             f"z:min_buckets:{int(t.buckets.min_buckets)}/max_buckets:{int(t.buckets.max_buckets)}"
-            f"/limit_bucket:{int(t.buckets.limit_bucket)} sampling:{t.sampling}"
+            f"/limit_bucket:{int(t.buckets.limit_bucket)}"
+            f"/temperature:{t.buckets.temperature:g}/random_fraction:{t.buckets.random_fraction:g} sampling:{t.sampling}"
         ),
     )
     out["scores"] = object_rank_shedule_to_str(
@@ -686,7 +673,8 @@ class BaseEvaluator:
 
     @property
     def buckets_space(self) -> int:
-        return self.loaded_rank ** 2 + self.loaded_rank
+        rank = int(self.loaded_rank)
+        return rank * (rank + 1) // 2
 
     @staticmethod
     def _path_rank_range(path: Path) -> Tuple[Optional[int], Optional[int]]:
@@ -1017,19 +1005,16 @@ class BaseEvaluator:
             self.best_evals.append(self.total_eval)
             self.best_eval = self.total_eval
             self._best_rank = rank
-            self.best_paths = [
-                self.current_path.branch_path(
-                    node,
-                    self.dao,
-                    self.x0,
-                )
-            ]
+            self.best_paths = []
         if rank == self._best_rank:
             if (
                 self.time_to_final_rank_seconds is None
                 or discovery_seconds < self.time_to_final_rank_seconds
             ):
                 self.time_to_final_rank_seconds = discovery_seconds
+            # The archive saves the first best path. Later ties must retain its seed.
+            if not self.best_paths:
+                self.best_seed = seed
             self.best_paths.append(
                 self.current_path.branch_path(
                     node,
@@ -1038,7 +1023,6 @@ class BaseEvaluator:
                 )
             )
             self.best_seen += counters[1]
-            self.best_seed = seed
 
     def run(self, params, seeds, max_workers=None):
         if len(params) != len(self.active_params):
@@ -1215,10 +1199,7 @@ class BaseEvaluator:
     def _pick_path_for_save(self) -> Path:
         if not self.best_paths:
             raise ValueError("no best paths available to save")
-        best_rank = min(p.final_node.state.rows for p in self.best_paths if p.final_node is not None)
-        candidates = [p for p in self.best_paths if p.final_node is not None and p.final_node.state.rows == best_rank]
-        # Prefer a shorter solution when ranks tie.
-        return min(candidates, key=self._path_depth)
+        return self.best_paths[0]
 
     def _auto_hashed_name(self, name: str, path: Path) -> str:
         rank = int(path.final_node.state.rows)
@@ -1306,13 +1287,17 @@ class BaseEvaluator:
         x = _rank_args(x, vals, ranks=ranks, values=values)
         self.dao.mode.pool = _to_action_pool_schedule(x)
 
+    def set_neutral_escape(self, trials=0, *, pool=-1):
+        """Set maximum consecutive neutral steps and per-step sampling across the existing schedule."""
+        self.dao.mode.pool = RankSchedule(points=[
+            (rank, ActionPool(final_size=value.final_size, neutral_trials=int(trials),
+                              neutral_pool=int(pool)))
+            for rank, value in self.dao.mode.pool.points
+        ])
+
     def set_tohpe_search(self, x: Any = None, vals=None, *, ranks=None, values=None):
         x = _rank_args(x, vals, ranks=ranks, values=values)
         self.dao.mode.tohpe = _to_tohpe_search_schedule(x)
-
-    def set_tohpeprefix_search(self, x: Any = None, vals=None, *, ranks=None, values=None):
-        x = _rank_args(x, vals, ranks=ranks, values=values)
-        self.dao.mode.tohpeprefix = _to_tohpeprefix_search_schedule(x)
 
     def set_todd_search(self, x: Any = None, vals=None, *, ranks=None, values=None):
         x = _rank_args(x, vals, ranks=ranks, values=values)

@@ -21,7 +21,7 @@ from node import (
     ToddSearch,
     TohpePrefixSearch,
     TohpeSearch,
-    ZBucketSearch,
+    ZBucketSearch as _NativeZBucketSearch,
 )
 from path_store import DATA_PATH, PathStore, X0_LENGTH
 from policy_expr import (
@@ -193,7 +193,7 @@ def find_rank(path, rank):
         if mat.rows < rank:
             return path[max(i-1, 0)]
     return path[-1]
-        
+
 def get_matrix(name: Optional[str] = None) -> Matrix:
     if name is None:
         return Matrix.from_numpy(load_matrix_array(DEFAULT_MATRIX_PATH))
@@ -202,9 +202,9 @@ def get_matrix(name: Optional[str] = None) -> Matrix:
 
 #--------------------------- RANK ----------------------------
 def _is_rank_list(x: Any) -> bool:
-    if not isinstance(x, Iterable): 
+    if not isinstance(x, Iterable):
         return False
-    x = list(x) 
+    x = list(x)
     return len(x) > 0 and isinstance(x[0], (list, tuple)) and len(x[0]) == 2
 
 def _to_rank_schedule(x: Any) -> "RankSchedule":
@@ -349,7 +349,11 @@ def _to_action_pool(x: Any) -> "ActionPool":
     if isinstance(x, ActionPool):
         return x
     if isinstance(x, Mapping):
-        return ActionPool(final_size=int(x.get("final_size", 16)))
+        return ActionPool(
+            final_size=int(x.get("final_size", 16)),
+            neutral_trials=int(x.get("neutral_trials", 0)),
+            neutral_pool=int(x.get("neutral_pool", -1)),
+        )
     if isinstance(x, (int, float)) and not isinstance(x, bool):
         return ActionPool(final_size=int(x))
     raise TypeError("ActionPool expects ActionPool, mapping, or integer final_size")
@@ -386,14 +390,41 @@ def _to_source_pool(x: Any, *, default_keep: int) -> "SourcePool":
         return SourcePool(keep=int(x.get("keep", default_keep)), reserve=int(x.get("reserve", 0)))
     raise TypeError("SourcePool expects SourcePool or mapping")
 
-def _to_z_bucket_search(x: Any) -> "ZBucketSearch":
-    if isinstance(x, ZBucketSearch):
+def ZBucketSearch(
+    min_buckets: int = 32,
+    max_buckets: int = 0,
+    limit_bucket: int = -1,
+    *,
+    temperature: float = 0.0,
+    random_fraction: float = 0.0,
+):
+    """Choose distinct TODD z buckets without replacement.
+
+    The first three arguments retain the saved-policy budget order. Each draw
+    is uniform with probability random_fraction in [0, 1]. Remaining draws
+    prefer the largest bucket at temperature 0 or weight each bucket by
+    (1 + size)**(1 / temperature) at positive temperature. This affects
+    generation independently of ActionSelection's beam temperature.
+    """
+    return _NativeZBucketSearch(
+        min_buckets=int(min_buckets),
+        max_buckets=int(max_buckets),
+        limit_bucket=int(limit_bucket),
+        temperature=float(temperature),
+        random_fraction=float(random_fraction),
+    )
+
+
+def _to_z_bucket_search(x: Any) -> "_NativeZBucketSearch":
+    if isinstance(x, _NativeZBucketSearch):
         return x
     if isinstance(x, Mapping):
         return ZBucketSearch(
             min_buckets=int(x.get("min_buckets", 32)),
             max_buckets=int(x.get("max_buckets", 0)),
             limit_bucket=int(x.get("limit_bucket", -1)),
+            temperature=float(x.get("temperature", 0.0)),
+            random_fraction=float(x.get("random_fraction", 0.0)),
         )
     raise TypeError("ZBucketSearch expects ZBucketSearch or mapping")
 
@@ -405,6 +436,9 @@ def _to_tohpe_search(x: Any) -> "TohpeSearch":
             sampling=_to_sampling_budget(x.get("sampling", SamplingBudget())),
             pool=_to_source_pool(x.get("pool", SourcePool(keep=2, reserve=0)), default_keep=2),
             z_choices=int(x.get("z_choices", 8)),
+            target_min_red=int(x.get("target_min_red", 1)),
+            randomize_ties=bool(x.get("randomize_ties", False)),
+            target_max_red=int(x.get("target_max_red", 2**31 - 1)),
         )
     raise TypeError("TohpeSearch expects TohpeSearch or mapping")
 
@@ -433,6 +467,7 @@ def _to_todd_search(x: Any) -> "ToddSearch":
         return ToddSearch(
             sampling=_to_sampling_budget(x.get("sampling", SamplingBudget())),
             pool=_to_source_pool(x.get("pool", SourcePool(keep=16, reserve=0)), default_keep=16),
+            skip_tohpe_only=bool(x.get("skip_tohpe_only", False)),
             actions_per_bucket=int(x.get("actions_per_bucket", 4)),
             buckets=_to_z_bucket_search(x.get("buckets", ZBucketSearch())),
         )
@@ -539,7 +574,7 @@ def object_rank_shedule_to_str(dss: List[RankSchedule], ranks: List[int], conver
                 output_v.append(convert(v))
                 break
     return [tuple(output_r), tuple(output_v)]
-    
+
 def dao_rank_to_str(daos: List[Dao], ranks: List[int]):
     out = {}
     out["action_selection"] = object_rank_shedule_to_str(
@@ -550,21 +585,15 @@ def dao_rank_to_str(daos: List[Dao], ranks: List[int]):
     out["action_pool"] = object_rank_shedule_to_str(
         [dao.mode.pool for dao in daos],
         ranks,
-        lambda p: f"final:{int(p.final_size)}",
+        lambda p: (f"final:{int(p.final_size)} neutral_trials:{p.neutral_trials} "
+                   f"neutral_pool:{p.neutral_pool}"),
     )
     out["tohpe"] = object_rank_shedule_to_str(
         [dao.mode.tohpe for dao in daos],
         ranks,
         lambda t: (
-            f"pool:{int(t.pool.keep)}/{int(t.pool.reserve)} z_choices:{int(t.z_choices)} sampling:{t.sampling}"
-        ),
-    )
-    out["tohpeprefix"] = object_rank_shedule_to_str(
-        [dao.mode.tohpeprefix for dao in daos],
-        ranks,
-        lambda t: (
-            f"pool:{int(t.pool.keep)}/{int(t.pool.reserve)} actions:{int(t.actions_per_bucket)} "
-            f"buckets:{t.buckets} sampling:{t.sampling}"
+            f"pool:{int(t.pool.keep)}/{int(t.pool.reserve)} z_choices:{int(t.z_choices)} "
+            f"target_red:{t.target_min_red}..{t.target_max_red} randomize_ties:{t.randomize_ties} sampling:{t.sampling}"
         ),
     )
     out["todd"] = object_rank_shedule_to_str(
@@ -572,9 +601,10 @@ def dao_rank_to_str(daos: List[Dao], ranks: List[int]):
         ranks,
         lambda t: (
             f"pool:{int(t.pool.keep)}/{int(t.pool.reserve)} "
-            f"per_bucket:{int(t.actions_per_bucket)} "
+            f"per_bucket:{int(t.actions_per_bucket)} skip_tohpe_only:{t.skip_tohpe_only} "
             f"z:min_buckets:{int(t.buckets.min_buckets)}/max_buckets:{int(t.buckets.max_buckets)}"
-            f"/limit_bucket:{int(t.buckets.limit_bucket)} sampling:{t.sampling}"
+            f"/limit_bucket:{int(t.buckets.limit_bucket)}"
+            f"/temperature:{t.buckets.temperature:g}/random_fraction:{t.buckets.random_fraction:g} sampling:{t.sampling}"
         ),
     )
     out["scores"] = object_rank_shedule_to_str(
@@ -591,16 +621,16 @@ def _selected_rank_steps(best_ranks, max_lines=10):
     n = len(best_ranks)
     if n <= max_lines:
         return list(range(n))
-    
+
     # Get unique ranks and their first occurrence
     rank_to_step = {}
     for i, rank in enumerate(best_ranks):
         if rank not in rank_to_step:  # Keep first occurrence
             rank_to_step[rank] = i
-    
+
     # Sort ranks in ascending order (better ranks first if lower is better)
     unique_ranks = sorted(rank_to_step.keys())
-    
+
     if len(unique_ranks) <= max_lines:
         # If we have few unique ranks, print them all plus last
         selected_steps = set()
@@ -610,23 +640,23 @@ def _selected_rank_steps(best_ranks, max_lines=10):
         selected_steps = sorted(selected_steps)
     else:
         selected_steps = []
-        
+
         first_rank = unique_ranks[0]
         selected_steps.append(rank_to_step[first_rank])
         step_size = (len(unique_ranks) - 1) / (max_lines - 2)  # -2 for first and last
-        
+
         for i in range(1, max_lines - 1):
             rank_idx = int(i * step_size)
             if rank_idx < len(unique_ranks):
                 rank = unique_ranks[rank_idx]
                 selected_steps.append(rank_to_step[rank])
-        
+
         last_step = n - 1
         if last_step not in selected_steps:
             selected_steps.append(last_step)
-        
+
         selected_steps = sorted(set(selected_steps))
-    
+
     return selected_steps
 
 
@@ -735,7 +765,12 @@ class BaseEvaluator:
 
     @property
     def buckets_space(self) -> int:
-        return self.loaded_rank ** 2 + self.loaded_rank
+        # Size of the full z-bucket space: the TODD index builds one bucket per
+        # row and per unordered row-pair sum (ToddIndex::build_sum_buckets_),
+        # i.e. R + R*(R-1)/2 ~= R**2/2 -- not R**2 + R, which counted ordered
+        # pairs and overstated the space by exactly 2x.
+        rank = int(self.loaded_rank)
+        return rank + rank * (rank - 1) // 2
 
     @staticmethod
     def _path_rank_range(path: Path) -> Tuple[Optional[int], Optional[int]]:
@@ -820,18 +855,27 @@ class BaseEvaluator:
         self.loaded_path_name = None
         self.loaded_path_limit_bucket = None
         self.loaded_path_root_dir = path_root_dir
+        self._pending_load_record: Optional[Tuple[str, str, int]] = None
         self.init_rank_thr = init_rank_thr
         self.margin = int(margin)
         self.best_paths = []
+        self.reroot_loaded_path = os.getenv(
+            "VARTODD_REROOT_LOADED_PATH", "false"
+        ).lower() in {"1", "true", "yes", "on"}
+        self._loaded_reroot_path = None
         self.best_ranks = []
         self.best_evals = []
-        self._best_rank = 10000
+        self._best_rank = float("inf")
         self.best_eval = 0
         self.total_eval = 0
         self.best_seen = 0
         self._search_started_at = time.perf_counter()
         self.time_to_final_rank_seconds: Optional[float] = None
         self.best_seed = None
+        # Distinct seeds evaluated across the whole search, in first-use order.
+        # Reported in the aux so a mutation can see how many seeds the parent's
+        # objective actually averaged over, not just what its SEEDS tuple said.
+        self.seeds_used: List[int] = []
         self.dao: Dao = Dao()
         self.max_depth = DEFAULT_MAX_DEPTH if max_depth is None else int(max_depth)
         if mat is None and path_name == "init":
@@ -876,7 +920,30 @@ class BaseEvaluator:
         self._parameter_group_layout: Optional[
             Tuple[Tuple[str, Tuple[int, ...]], ...]
         ] = None
+        # Build the policy before the load is counted: reinit() runs
+        # policy_mapping, which is where a malformed score, an unknown knob or
+        # a bad setter call raises. Surviving it is a strong signal the child
+        # will actually run, so the path's reuse budget is spent on evidence
+        # rather than on a program that dies at construction.
         self.reinit()
+        self._flush_pending_load_record()
+
+    def _flush_pending_load_record(self) -> None:
+        """Count the saved-path load now that the policy has been built.
+
+        Called once, after reinit() returns without raising. Failing to record
+        must not take down a run that is otherwise fine, so a store error is
+        swallowed -- the reuse counter is bookkeeping, not correctness.
+        """
+        pending = getattr(self, "_pending_load_record", None)
+        if pending is None:
+            return
+        self._pending_load_record = None
+        name, root_dir, rank_thr = pending
+        try:
+            PathStore(root_dir=root_dir).record_load(name, init_rank_thr=rank_thr)
+        except Exception:
+            pass
 
     def _record_init_event(self) -> None:
         eval_step = max(1, int(self.total_eval))
@@ -897,13 +964,19 @@ class BaseEvaluator:
         self.loaded_path_root_dir = root_dir
         self.load_path(path_name, root_dir=root_dir)
         loaded_path = self.best_paths[0]
+        if self.reroot_loaded_path:
+            self._loaded_reroot_path = loaded_path
         self.loaded_path_rank = int(loaded_path.final_node.state.rows)
         self.loaded_path_limit_bucket = PathStore._path_todd_limit_buckets(
             {}, loaded_path.daos
         )
         self.init_rank_thr = int(rank_thr)
         self._validate_saved_path_threshold(loaded_path, path_name, int(rank_thr))
-        PathStore(root_dir=root_dir).record_load(path_name, init_rank_thr=int(rank_thr))
+        # The use is recorded only once the policy has been built successfully
+        # (see __init__). A program whose policy_mapping raises never runs, so
+        # counting its load here would spend the path's reuse budget on a
+        # child that produced no evidence.
+        self._pending_load_record = (str(path_name), str(root_dir), int(rank_thr))
 
         init_path = loaded_path.branch_path_at(rank_thr=int(rank_thr))
         self.current_path = init_path
@@ -929,11 +1002,22 @@ class BaseEvaluator:
         self.best_seed = None
         return init_path.final_node.state
 
+    def _reroot_paths(self):
+        """Include the original path without crediting it as new search output."""
+        loaded = getattr(self, "_loaded_reroot_path", None)
+        if not getattr(self, "reroot_loaded_path", False) or loaded is None:
+            return self.best_paths
+        # Prefer the loaded path on ties; a strictly better new descent wins.
+        return sorted(
+            [loaded, *self.best_paths], key=lambda path: path.final_node.state.rows
+        )
+
     def set_up_new_init(self, path_num:int, rank_thr:int, xopt=None):
 
-        if path_num >= len(self.best_paths):
+        candidates = self._reroot_paths()
+        if path_num < 0 or path_num >= len(candidates):
             return None
-        new_path = self.best_paths[path_num].branch_path_at(rank_thr=rank_thr)
+        new_path = candidates[path_num].branch_path_at(rank_thr=rank_thr)
         if new_path is None:
             return None
         self.current_path = new_path
@@ -948,7 +1032,7 @@ class BaseEvaluator:
             self.x0 = new_path.x0s[-1]
         self.reinit()
         return self.extract_active()
-    
+
     @property
     def init(self):
         return self.current_path.final_node.state
@@ -959,8 +1043,8 @@ class BaseEvaluator:
 
     @property
     def path_num(self):
-        return len(self.best_paths)
-        
+        return len(self._reroot_paths())
+
     @property
     def best_rank(self):
         return self._best_rank
@@ -998,6 +1082,9 @@ class BaseEvaluator:
         ):
             self.active_params.append(slot)
         self.idx += 1
+        self.max_parameter_count = max(
+            getattr(self, "max_parameter_count", 0), self.idx
+        )
         return mapping(self.x0[slot], **mapping_kwargs)
 
     def parameter_group_names(self) -> Tuple[str, ...]:
@@ -1053,7 +1140,7 @@ class BaseEvaluator:
         for i, a in enumerate(self.active_params):
             self.x0[a] = x[i]
         return self.x0
-    
+
     def reinit(self):
         self.active_params = []
         self._parameter_groups = {}
@@ -1073,10 +1160,10 @@ class BaseEvaluator:
                 "active parameter values"
             )
         return self.extract_active()
-        
+
     def extract_active(self):
         return np.asarray([self.x0[a] for a in self.active_params], dtype=float)
-        
+
     def __call__(self, params: Iterable):
         raise NotImplementedError
 
@@ -1125,6 +1212,11 @@ class BaseEvaluator:
         other_loaded_rank = getattr(other, "loaded_rank", getattr(other, "init_rank", 1))
         other_init_events = getattr(other, "init_events", [(1, int(other_loaded_rank))])
 
+        # Seeds are a union across merged states: both halves really ran them.
+        for _seed in getattr(other, "seeds_used", []):
+            if _seed not in self.seeds_used:
+                self.seeds_used.append(_seed)
+
         if other._best_rank < self._best_rank:
             self.best_seen = other.best_seen
             self.best_ranks = list(other.best_ranks)
@@ -1165,19 +1257,16 @@ class BaseEvaluator:
             self.best_evals.append(self.total_eval)
             self.best_eval = self.total_eval
             self._best_rank = rank
-            self.best_paths = [
-                self.current_path.branch_path(
-                    node,
-                    self.dao,
-                    self.x0,
-                )
-            ]
+            self.best_paths = []
         if rank == self._best_rank:
             if (
                 self.time_to_final_rank_seconds is None
                 or discovery_seconds < self.time_to_final_rank_seconds
             ):
                 self.time_to_final_rank_seconds = discovery_seconds
+            # The archive saves the first best path. Later ties must retain its seed.
+            if not self.best_paths:
+                self.best_seed = seed
             self.best_paths.append(
                 self.current_path.branch_path(
                     node,
@@ -1186,7 +1275,6 @@ class BaseEvaluator:
                 )
             )
             self.best_seen += counters[1]
-            self.best_seed = seed
 
     def run(self, params, seeds, max_workers=None):
         if len(params) != len(self.active_params):
@@ -1194,6 +1282,9 @@ class BaseEvaluator:
         self._raise_if_soft_deadline()
         self.insert(params)
         self.reinit()
+        for _seed in seeds:
+            if int(_seed) not in self.seeds_used:
+                self.seeds_used.append(int(_seed))
         if max_workers is None:
             max_workers = DEFAULT_SEED_WORKERS
         worker_count = max(1, min(int(max_workers), len(seeds)))
@@ -1309,7 +1400,7 @@ class BaseEvaluator:
         else:
             self.path_name = self.save_path("", path=best_path)
         return (
-            best_path.final_node.state.to_numpy(), 
+            best_path.final_node.state.to_numpy(),
             best_path.format_path_stats(start_rank=stats_start_rank),
             "\nsearch_stat:\n" +
             f"rank 0.9q={np.quantile(self.tcount, 0.9) if self.tcount else 'n/a'} \n" +
@@ -1317,7 +1408,10 @@ class BaseEvaluator:
             print_uniform_by_rank(self.best_ranks, self.best_evals, 8, self.init_events) +
             optimizer_landscape_summary(self.best_ranks, self.best_evals, self.total_eval, self.best_seen) +
             f"total_evals: {self.total_eval}" +
-            f"\nbest_seen_times: {self.best_seen}" + 
+            f"\nbest_seen_times: {self.best_seen}" +
+            f"\nseeds_used: {len(self.seeds_used)} {self.seeds_used}" +
+            f"\nparameter_count: {getattr(self, 'max_parameter_count', 0)}" +
+            (f"\nbest_seed: {self.best_seed}" if self.best_seed is not None else "") +
             # f"\ntime_to_final_rank_seconds: {self.time_to_final_rank_seconds if self.time_to_final_rank_seconds is not None else 'n/a'}" +
             (f"\ntimeout_salvaged: 1" if timeout_salvage else "") +
             reuse_note +
@@ -1364,10 +1458,7 @@ class BaseEvaluator:
     def _pick_path_for_save(self) -> Path:
         if not self.best_paths:
             raise ValueError("no best paths available to save")
-        best_rank = min(p.final_node.state.rows for p in self.best_paths if p.final_node is not None)
-        candidates = [p for p in self.best_paths if p.final_node is not None and p.final_node.state.rows == best_rank]
-        # Prefer a shorter solution when ranks tie.
-        return min(candidates, key=self._path_depth)
+        return self.best_paths[0]
 
     def _auto_hashed_name(self, name: str, path: Path) -> str:
         rank = int(path.final_node.state.rows)
@@ -1422,19 +1513,21 @@ class BaseEvaluator:
         store = PathStore(root_dir=root_dir)
         fallback = self.dao if dao_fallback is None else dao_fallback
         self.best_paths = store.load(name, dao_fallback=fallback)
+        self.best_seed = None
         if len(self.best_paths) == 0:
             raise RuntimeError(f"Empty paths for path_name={name}")
         return self.best_paths
-    
+
     def insert_path(self, name: str, root_dir: str = DATA_PATH, dao_fallback: Optional[Dao] = None):
         store = PathStore(root_dir=root_dir)
         fallback = self.dao if dao_fallback is None else dao_fallback
         self.best_paths = store.load(name, dao_fallback=fallback)
+        self.best_seed = None
         self._best_rank = self.best_paths[0].final_node.state.rows
         self.best_seen = 1
         self.total_eval = 1
         return self.best_paths
-    
+
     def set_scores(
         self,
         x: Any = None,
@@ -1469,13 +1562,24 @@ class BaseEvaluator:
         x = _rank_args(x, vals, ranks=ranks, values=values)
         self.dao.mode.pool = _to_action_pool_schedule(x)
 
+    def set_neutral_escape(self, trials=0, *, pool=-1):
+        """Set maximum consecutive neutral steps and per-step sampling across the existing schedule."""
+        self.dao.mode.pool = RankSchedule(points=[
+            (rank, ActionPool(final_size=value.final_size, neutral_trials=int(trials),
+                              neutral_pool=int(pool)))
+            for rank, value in self.dao.mode.pool.points
+        ])
+
     def set_tohpe_search(self, x: Any = None, vals=None, *, ranks=None, values=None):
         x = _rank_args(x, vals, ranks=ranks, values=values)
         self.dao.mode.tohpe = _to_tohpe_search_schedule(x)
 
     def set_tohpeprefix_search(self, x: Any = None, vals=None, *, ranks=None, values=None):
         x = _rank_args(x, vals, ranks=ranks, values=values)
-        self.dao.mode.tohpeprefix = _to_tohpeprefix_search_schedule(x)
+        # Frozen programs still pass a disabled legacy schedule.
+        for _, search in _to_tohpeprefix_search_schedule(x).points:
+            if search.pool.keep > 0 or search.pool.reserve > 0:
+                raise ValueError("TOHPEprefix was removed. Use TOHPE or TODD.")
 
     def set_todd_search(self, x: Any = None, vals=None, *, ranks=None, values=None):
         x = _rank_args(x, vals, ranks=ranks, values=values)

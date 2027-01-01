@@ -101,13 +101,13 @@ inline float knob_value(const KnobFrame& f, Knob knob) noexcept {
     case Knob::pool_tohpe:
         return f.pool_tohpe;
     case Knob::pool_prefix:
-        return f.pool_prefix;
+        return 0;
     case Knob::pool_todd:
         return f.pool_todd;
     case Knob::f_tohpe:
         return f.pool_tohpe / std::max(1.0f, f.pool_size);
     case Knob::f_prefix:
-        return f.pool_prefix / std::max(1.0f, f.pool_size);
+        return 0;
     case Knob::f_todd:
         return f.pool_todd / std::max(1.0f, f.pool_size);
     case Knob::source:
@@ -213,8 +213,8 @@ KnobMask site_available_knobs(PolicySite site) noexcept {
     // composition and the k/l indices.
     static const KnobMask finalization = exploration | make_mask({
         Knob::tohpe, Knob::ntohpe, Knob::rank_red, Knob::nrank_red, Knob::rank_dim, Knob::nrank_dim,
-        Knob::rank_score, Knob::nrank_score, Knob::pool_size, Knob::pool_tohpe, Knob::pool_prefix,
-        Knob::pool_todd, Knob::f_tohpe, Knob::f_prefix, Knob::f_todd, Knob::k_idx, Knob::l_idx,
+        Knob::rank_score, Knob::nrank_score, Knob::pool_size, Knob::pool_tohpe,
+        Knob::pool_todd, Knob::f_tohpe, Knob::f_todd, Knob::k_idx, Knob::l_idx,
         Knob::population_size,
     });
 

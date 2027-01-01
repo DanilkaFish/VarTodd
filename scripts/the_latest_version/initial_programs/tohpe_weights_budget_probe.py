@@ -60,13 +60,13 @@ def explore_score(k, p, fn):
 
     This is TOHPE's stage, where candidates are cheap and plentiful, so the
     pool can afford to prefer reduction that did not require a large bucket.
-    The exponential decay in nbucket is a multiplicative discount: unlike a
+    The exponential decay in bucket is a multiplicative discount: unlike a
     negative bucket weight, it cannot be cancelled by simply finding a larger
     reduction, so expensive buckets stay expensive at every reduction scale.
 
-    Reading nbucket here is free: the inner z search ranks z by the reduction
-    band, never by this score, so the score only ever runs on the candidates
-    that reach the pool.
+    Cost: reading bucket here gives up the inner z search's reduction-only
+    fast path. Deliberate -- with a light TODD budget this stage is the cheap
+    one, and bucket cost is exactly what it should be discriminating on.
     """
     cheapness = fn.exp(-k.bucket * fn.abs(p.w(1)))
     return k.red * p.w(0) * cheapness + k.ndim * p.w(2) - k.nzw * fn.abs(p.w(3))

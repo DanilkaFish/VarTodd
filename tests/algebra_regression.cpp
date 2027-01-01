@@ -174,7 +174,6 @@ void small_matrix(const std::vector<U>& p, std::size_t n, int mode) {
         auto basis = unpack(ns.basis());
         auto reduced = basis;
         require(reduce(reduced, m).size() == basis.size(), "TODD basis is dependent");
-        require(ns.tohpe_prefix_size() <= ns.basis().rows(), "invalid compact prefix dimension");
         std::vector<U> delta(m);
         for (std::size_t i = 0; i < m; ++i) delta[i] = cubic(p[i] ^ z, n) ^ cubic(p[i], n) ^ cubic(z, n);
         std::set<std::set<U>> expected, actual;
@@ -235,8 +234,8 @@ void split_solver() {
                 [&](index_t i, RowView row) { assign(row, a[i]); });
             Matrix copy(a);
             auto materialized = solve_and_build_solution_basis(copy, divider, empty, nullptr, 0);
-            require(generated.basis.cols() == width && materialized.cols() == width, "split solver lost output width");
-            require(same_span(unpack(generated.basis), expected, width), "generated split solver misses a dependency");
+            require(generated.cols() == width && materialized.cols() == width, "split solver lost output width");
+            require(same_span(unpack(generated), expected, width), "generated split solver misses a dependency");
             require(same_span(unpack(materialized), expected, width), "materialized split solver misses a dependency");
         }
 }
@@ -256,6 +255,7 @@ void wide_tohpe() {
                     constraints.push_back(std::move(row));
                 }
             const auto expected = kernel(constraints, m);
+            require(get_tohpe_dim(p) == expected.size(), "rank-only nullity differs from byte-array oracle");
             for (int mode : {0, 20}) {
                 MatrixWithData data(p, false, mode);
                 const auto& basis = data.tohpe_basis();
@@ -263,6 +263,68 @@ void wide_tohpe() {
                 require(same_span(unpack(basis), expected, m), "wide TOHPE basis differs from byte-array oracle");
             }
         }
+}
+
+void indexed_todd() {
+    std::mt19937_64 rng(3097);
+    bool saw_extra = false, saw_collapsed_prefix = false;
+    for (index_t n : {16, 30, 31, 48, 60, 61, 65, 95, 96, 120, 121}) {
+        // A TOHPE dependency, a four-row affine plane (two-pair
+        // buckets), and independent rows crossing word boundaries.
+        // Add all nonzero rows of a disjoint subspace to exercise large
+        // TOHPE bases with both the 64-bit and 128-bit rank projections.
+        const index_t extra_rows = n == 31 ? 15 : n == 95 ? 31 : 0;
+        Matrix p(26 + extra_rows, n);
+        for (index_t i = 0; i < 7; ++i) p[i].data()[0] = i + 1;
+        p[7].set(3);
+        p[8].set(4);
+        p[9].set(5);
+        p[10].data()[0] = 56;
+        // A disjoint four-coordinate instance with genuinely new TODD moves.
+        constexpr U extra[] = {1, 2, 3, 4, 5, 6, 8, 9};
+        for (index_t i = 0; i < 8; ++i) p[11 + i].data()[0] = extra[i] << 6;
+        for (index_t i = 19; i < 26; ++i)
+            for (index_t j = 0; j < n; ++j)
+                if (rng() & 1) p[i].set(j);
+        for (index_t i = 0; i < extra_rows; ++i)
+            p[26 + i].data()[0] = (i + 1) << 10;
+        auto data = MatrixWithData::for_full_todd(p);
+        const auto& idx = data->index();
+        FullToddGenerator gen(data), filtered(data);
+        require(get_tohpe_dim(p) == data->tohpe_basis().rows(), "rank-only dimension mismatch");
+        if (extra_rows)
+            require(data->tohpe_basis().rows() > (n == 31 ? 4u : 16u), "missing large TOHPE test basis");
+        bool screened_one = false, screened_two = false;
+        std::vector<SumEntry> entries;
+        PivotMap pivots;
+        // Revisit all buckets after the short-scan warmup, including
+        // singletons and two-pair buckets encountered early in ID order.
+        for (index_t i = 0; i < 2 * idx.buckets_num(); ++i) {
+            const auto id = static_cast<std::uint32_t>(i % idx.buckets_num());
+            idx.materialize_bucket(id, entries);
+            const auto z = idx.key_of(id);
+            const auto expected = gen.full_todd_kernel(z, entries.data(), entries.size());
+            const auto prefix = detail::build_transformed_tohpe_basis(
+                data->tohpe_basis(), entries.data(), entries.size(), pivots, p.rows());
+            const bool adds = expected.rows() > prefix.rows();
+            auto bucket = gen.make_bucket(id, false);
+            auto sparse = filtered.make_bucket(id, true);
+            require(bucket.dim == expected.rows() && sparse.dim == expected.rows(), "indexed dimension changed");
+            require(!bucket.skipped && bool(bucket.space) == (expected.rows() > 0), "default filter changed");
+            require(sparse.skipped == !adds && bool(sparse.space) == adds, "incorrect TOHPE-only filter");
+            if (bucket.space) require(bucket.space->basis() == expected, "indexed TODD basis or order changed");
+            if (sparse.space) require(sparse.space->basis() == expected, "filter truncated a mixed basis");
+            if (bucket.screened) {
+                require(!adds && prefix == expected && sparse.screened, "unsound projection certificate");
+                screened_one |= entries.size() == 1;
+                screened_two |= entries.size() == 2;
+            }
+            saw_extra |= adds;
+            saw_collapsed_prefix |= prefix.rows() < data->tohpe_basis().rows();
+        }
+        require(screened_one == (n <= 120) && screened_two == (n <= 120), "unexpected screening coverage");
+    }
+    require(saw_extra && saw_collapsed_prefix, "indexed test missed a required basis case");
 }
 
 void wide_todd() {
@@ -340,6 +402,7 @@ int main() {
         small_matrix({1,2,3,4,5,6,8,9}, 4, 0);
         split_solver();
         wide_tohpe();
+        indexed_todd();
         wide_todd();
         check_rank_counts({1}, 1, 0); // z=0, odd y: actual reduction is zero.
         check_rank_counts({1,1,2}, 3, 0); // duplicates outside an empty z bucket.

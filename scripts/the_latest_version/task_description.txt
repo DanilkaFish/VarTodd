@@ -173,7 +173,14 @@ misses, especially in difficult late-rank regions, but is much more expensive.
 
 `ZBucketSearch.min_buckets` is guaranteed research. `max_buckets` is a soft reserve cap
 (`0` means no soft cap). `limit_bucket` is a hard cap (`-1` means the full bucket space,
-`buckets_space = rank**2 + rank`).
+at most rank*(rank+1)/2 unique buckets).
+The third positional argument is `limit_bucket`. The keyword-only arguments
+`random_fraction` and `temperature` default to 0.
+Draw without replacement. Each draw is uniform with probability
+`random_fraction`, otherwise take a largest bucket or, for positive
+temperature T, sample with weight `(1 + bucket_size)**(1/T)`.
+Use a small hard cap when diversifying. The soft target can be exceeded
+until the first positive action.
 
 Finite bucket limits trade coverage for throughput. A small limit can expose fewer
 rare actions but may permit more optimizer evaluations or independent seeds. A
@@ -191,23 +198,21 @@ ActionPool(final_size=FINAL_POOL_SIZE)
 ActionSelection(beamwidth=BEAMWIDTH, mode=SELECTION_MODE, temperature=TEMPERATURE)
 ```
 
-`keep=0` disables a source. `reserve` protects actions for the final merge. `final_size`
-caps the merged pool. `beamwidth=1` is a single-action descent. `mode="best"` is
-deterministic; `mode="softmax"` uses `temperature` for stochastic selection.
+A source with `keep=0` is disabled. TOHPE keeps raw actions. TODD keeps distinct
+successor states after applying the per-bucket action cap. The exploration score
+determines which representatives survive deduplication and which candidates fill
+the merged pool, with priority for available source reserves. The effective
+capacity is the maximum of `final_size`, beamwidth and the sum of source reserves.
 
-`keep` controls source retention after candidates have been scored. Raising it is
-useful only when the source can generate distinct positive actions and the merged
-pool can consume them. `reserve` keeps a minimum contribution available for the
-merge; it is not an additional generation budget. `final_size` controls how many
-merged candidates reach finalization. If many candidates are generated but the
-final pool is small, final-score changes may have little effect because candidates
-are discarded earlier.
+Only this merged pool reaches finalization. A final score using `tohpe` or
+`ntohpe` pays for successor basis computation on each survivor. With one
+survivor, changing the final score cannot change the choice within that parent.
 
-Beam selection changes trajectory branching, not candidate generation. A larger
-beam can preserve alternatives but multiplies downstream state work. Softmax
-temperature should be nonnegative; temperature zero or `mode="best"` gives
-deterministic selection. Use stochastic selection when repeated actions or
-optimizer convergence suggest that deterministic choice is collapsing diversity.
+Each parent returns up to `beamwidth` children. Local selection uses the best
+final scores or samples by softmax at positive temperature. The global beam
+merges identical children from different parents, keeps the higher final score
+and ranks children by final score with seeded tie-breaking at each depth.
+The best rank seen is tracked separately.
 
 ## 4. Policy expressions
 
@@ -229,18 +234,19 @@ The public knobs are:
 | Both | `red` | Raw positive rank reduction of this action. Larger values are usually better, but a target band can deliberately prefer intermediate reductions. |
 | Both | `dim` | Binary null-space dimension for the candidate. It controls possible y coverage and often correlates with evaluation cost. |
 | Both | `ndim` | Dimension normalized by the local rank-dependent denominator. Useful for comparing states; constant across TOHPE candidates in one step. |
-| Both | `bucket` | Raw TODD bucket identifier. It is an identity/location feature, not a reduction and not a probability. |
+| Both | `bucket` | raw size of the collision bucket the candidate came from. |
 | Both | `yw` | Hamming weight or support size of y. It separates light and dense rewrites. |
 | Both | `nyw` | y weight normalized by the y-vector width. Use it when absolute width changes across states. |
 | Both | `zw` | Hamming weight or support size of z. It describes the bucket direction. |
 | Both | `nzw` | z weight normalized by `zsize`. It is useful for comparing bucket shapes. |
 | Both | `zsize` | Size of the z representation used for normalization. It is a denominator, not an action count. |
-| Both | `max_red` | Largest reduction observed in the relevant candidate group or state. Compare with `red` to express relative opportunity. |
+| Both | `max_red` | theoretical reduction ceiling for this bucket; always 2 * bucket. |
 | Both | `source` | Source tag: `1` for TOHPE and `3` for TODD. Use it to learn a source preference in merged pools. |
-| Both | `bucket_id` | Stable bucket index available for identity-sensitive tie breaking. Avoid treating it as an ordered quality score without evidence. |
-| Both | `dn` | Local dimension/rank normalizer used by the helper. Do not infer a global constant from one matrix. |
-| Both | `wvwn` | Local y-width normalizer used by the helper. It supports scale comparisons between states. |
-| Final only | `tohpe` | TOHPE-specific candidate measure in the merged pool. It can distinguish final candidates even though TOHPE dimension is constant during generation. |
+| Both | `bucket_id` | matrix-local bucket ID, or -1 for unindexed TOHPE. |
+| Both | `dn` | normalizer: TOHPE dimension plus five. |
+| Both | `ysize` | Number of parity rows. |
+| Both | `wvwn` | legacy alias of ysize: number of rows in the parity matrix. |
+| Final only | `tohpe` | TOHPE dimension of the resulting state (finalization only). |
 | Final only | `ntohpe` | `tohpe` normalized by the local dimension normalizer. |
 | Final only | `rank_red` | Number of generated positive candidates with strictly greater `red`. Ties and the candidate itself do not count; the best reduction has rank zero. |
 | Final only | `nrank_red` | `rank_red / max(1, population_size)`: the fraction of the generated positive population with strictly greater reduction. |
@@ -254,8 +260,8 @@ The public knobs are:
 | Final only | `pool_todd` | Number of finalized candidates originating from TODD. |
 | Final only | `f_tohpe` | TOHPE fraction of the finalized pool. |
 | Final only | `f_todd` | TODD fraction of the finalized pool. |
-| Final only | `k_idx` | Candidate position/index in the finalization context. Treat it as an ordering feature. |
-| Final only | `l_idx` | Additional local index for finalization ties or lookahead context. |
+| Final only | `k_idx` | first TODD bucket row index, INT_MAX for TOHPE. |
+| Final only | `l_idx` | second TODD bucket row index, INT_MAX for singletons or TOHPE. |
 
 `ndim = dim / dn`, `nyw = yw / wvwn`, `nzw = zw / max(1, zsize)`, and
 `ntohpe = tohpe / dn`. Each `nrank_*` divides its strict rank by

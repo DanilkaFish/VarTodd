@@ -1,7 +1,7 @@
 """Source-conditioned scores: TOHPE and TODD candidates judged differently.
 
 `k.source` tags each candidate with the search that produced it (1 TOHPE,
-2 TOHPE-prefix, 3 TODD), and no existing seed reads it. The two sources are not
+3 TODD), and no existing seed reads it. The two sources are not
 interchangeable: TOHPE is cheap and floods the pool with similar mid-band
 actions, TODD is expensive and produces the rare late-band actions the descent
 eventually depends on. Scoring both with one formula means whichever source is
@@ -112,9 +112,7 @@ class Evaluator(BaseEvaluator):
                 SamplingBudget(one_hot=8, sparse=2, dense=0, sparse_max_weight=2),
                 SourcePool(keep=self.int_range(4, 8), reserve=2),
                 actions_per_bucket=self.int_range(2, 4),
-                buckets=ZBucketSearch(
-                    min_buckets=24, max_buckets=todd_cap, limit_bucket=todd_cap
-                ),
+                buckets=ZBucketSearch(min_buckets=24, max_buckets=todd_cap, limit_bucket=todd_cap),
             )
         )
 
