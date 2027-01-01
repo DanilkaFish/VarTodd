@@ -1,5 +1,20 @@
 # Ancilla-free binary-field multipliers
 
+Run the Boolean circuit tests from the VarTodd root with NumPy and SymPy.
+
+```sh
+python scripts/gf_vandaele_wo_anc_generation/test_gf2.py -v
+```
+
+The tests use the raw `ccz_list` from `gf_mult_synt`. Each triple contains
+two control masks and a target mask. In the Toffoli interpretation the
+target is XORed into C when both controls are odd. For inputs $x^i$ and
+$x^j$, the controls are just `left[i]` and `right[j]`. The test compares the
+output with $x^{i+j}$ reduced by SymPy. Bilinearity makes these basis pairs
+sufficient for all inputs. No saved matrices or parity conversion are needed.
+
+## Check one polynomial or a saved matrix
+
 From the VarTodd root, specify all nonzero exponents in descending order.
 For example, these commands check and generate the multiplier for x⁵ + x² + 1.
 
